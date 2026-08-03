@@ -24,9 +24,13 @@ import threading
 import pytest
 
 from sceptre_pipeline import recorder as recorder_mod
-from sceptre_pipeline.queues import BoundedRawQueue
+from sceptre_pipeline.queues import BatchQueue
 from sceptre_pipeline.recorder import Recorder
-from sceptre_pipeline.sources import DEFAULT_RCVBUF_BYTES, LiveSource
+from sceptre_pipeline.sources import (
+    DEFAULT_RCVBUF_BYTES,
+    LiveSource,
+    PortableReceiver,
+)
 
 SOURCES_LOGGER = "sceptre_pipeline.sources"
 
@@ -61,8 +65,14 @@ class FakeSocket:
 
 def _live_source(**kwargs) -> LiveSource:
     return LiveSource(
-        "127.0.0.1", 0, BoundedRawQueue(maxsize=64), threading.Event(), **kwargs
+        "127.0.0.1", 0, BatchQueue(maxsize=64), threading.Event(), **kwargs
     )
+
+
+def _receiver() -> PortableReceiver:
+    """SO_RCVBUF handling moved onto the receiver, which is what LiveSource now
+    delegates its socket setup to; these unit tests target it directly."""
+    return PortableReceiver()
 
 
 # --- Part 1: SO_RCVBUF ------------------------------------------------------
@@ -74,39 +84,39 @@ def test_default_rcvbuf_is_multi_mib() -> None:
 
 def test_rcvbuf_option_applied_and_granted_size_logged(caplog, monkeypatch) -> None:
     monkeypatch.setattr(sys, "platform", "win32")  # echo semantics match FakeSocket
-    source = _live_source(rcvbuf_bytes=123_456)
+    receiver = _receiver()
     sock = FakeSocket()
 
     with caplog.at_level(logging.INFO, logger=SOURCES_LOGGER):
-        granted = source._configure_rcvbuf(sock)
+        granted = receiver._configure_rcvbuf(sock, 123_456)
 
     assert (socket.SOL_SOCKET, socket.SO_RCVBUF, 123_456) in sock.setsockopt_calls
     assert granted == 123_456
-    assert source.granted_rcvbuf == 123_456
+    assert receiver.granted_rcvbuf == 123_456
     logged = [r for r in caplog.records if "SO_RCVBUF" in r.getMessage()]
     assert logged, "granted SO_RCVBUF size was not logged"
     assert "123456" in logged[0].getMessage().replace(",", "").replace("_", "")
 
 
 def test_rcvbuf_refused_set_warns_and_continues(caplog) -> None:
-    source = _live_source()
+    receiver = _receiver()
     sock = FakeSocket(granted=212_992, set_raises=True)
 
     with caplog.at_level(logging.WARNING, logger=SOURCES_LOGGER):
-        granted = source._configure_rcvbuf(sock)  # must not raise
+        granted = receiver._configure_rcvbuf(sock, DEFAULT_RCVBUF_BYTES)  # must not raise
 
     assert granted == 212_992
-    assert source.granted_rcvbuf == 212_992
+    assert receiver.granted_rcvbuf == 212_992
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert any("SO_RCVBUF" in r.getMessage() for r in warnings)
 
 
 def test_rcvbuf_clamped_below_request_warns(caplog) -> None:
-    source = _live_source(rcvbuf_bytes=8 * 1024 * 1024)
+    receiver = _receiver()
     sock = FakeSocket(granted=416_768)  # Linux-style clamp to 2*rmem_max
 
     with caplog.at_level(logging.WARNING, logger=SOURCES_LOGGER):
-        source._configure_rcvbuf(sock)
+        receiver._configure_rcvbuf(sock, 8 * 1024 * 1024)
 
     warnings = [
         r
@@ -125,7 +135,7 @@ def test_rcvbuf_huge_value_never_kills_source(caplog) -> None:
     source = LiveSource(
         "127.0.0.1",
         0,
-        BoundedRawQueue(maxsize=64),
+        BatchQueue(maxsize=64),
         stop,
         rcvbuf_bytes=2 * 1024 * 1024 * 1024,
     )
@@ -144,11 +154,11 @@ def test_rcvbuf_linux_doubled_readback_clamp_detected(caplog, monkeypatch) -> No
     """Linux getsockopt reports DOUBLE the effective buffer: a clamp at
     rmem_max in [request/2, request) reads back >= request and must still warn."""
     monkeypatch.setattr(sys, "platform", "linux")
-    source = _live_source(rcvbuf_bytes=8 * 1024 * 1024)
+    receiver = _receiver()
     sock = FakeSocket(granted=12_582_912)  # 2 * 6 MiB: effective 6 MiB < 8 MiB
 
     with caplog.at_level(logging.WARNING, logger=SOURCES_LOGGER):
-        source._configure_rcvbuf(sock)
+        receiver._configure_rcvbuf(sock, 8 * 1024 * 1024)
 
     assert any(
         r.levelno == logging.WARNING and "SO_RCVBUF" in r.getMessage()
@@ -158,11 +168,11 @@ def test_rcvbuf_linux_doubled_readback_clamp_detected(caplog, monkeypatch) -> No
 
 def test_rcvbuf_linux_honored_doubled_readback_logs_info(caplog, monkeypatch) -> None:
     monkeypatch.setattr(sys, "platform", "linux")
-    source = _live_source(rcvbuf_bytes=8 * 1024 * 1024)
+    receiver = _receiver()
     sock = FakeSocket(granted=16_777_216)  # 2 * 8 MiB: request fully honored
 
     with caplog.at_level(logging.INFO, logger=SOURCES_LOGGER):
-        source._configure_rcvbuf(sock)
+        receiver._configure_rcvbuf(sock, 8 * 1024 * 1024)
 
     assert not any(r.levelno == logging.WARNING for r in caplog.records)
     assert any(
@@ -172,19 +182,19 @@ def test_rcvbuf_linux_honored_doubled_readback_logs_info(caplog, monkeypatch) ->
 
 
 def test_rcvbuf_getsockopt_failure_survives(caplog) -> None:
-    source = _live_source()
+    receiver = _receiver()
     sock = FakeSocket(get_raises=True)
 
     with caplog.at_level(logging.WARNING, logger=SOURCES_LOGGER):
-        granted = source._configure_rcvbuf(sock)  # must not raise
+        granted = receiver._configure_rcvbuf(sock, DEFAULT_RCVBUF_BYTES)  # must not raise
 
     assert granted is None
-    assert source.granted_rcvbuf is None
+    assert receiver.granted_rcvbuf is None
 
 
 def test_live_source_real_socket_applies_rcvbuf() -> None:
     stop = threading.Event()
-    source = LiveSource("127.0.0.1", 0, BoundedRawQueue(maxsize=64), stop)
+    source = LiveSource("127.0.0.1", 0, BatchQueue(maxsize=64), stop)
     source.start()
     try:
         assert source.ready.wait(2.0), "LiveSource never bound its socket"
@@ -201,7 +211,7 @@ def test_live_source_logs_recorder_capped_state_on_stop(caplog) -> None:
     stop = threading.Event()
     recorder = Recorder(max_bytes=recorder_mod.DEFAULT_LIVE_RECORD_MAX_BYTES)
     source = LiveSource(
-        "127.0.0.1", 0, BoundedRawQueue(maxsize=64), stop, recorder=recorder
+        "127.0.0.1", 0, BatchQueue(maxsize=64), stop, recorder=recorder
     )
     with caplog.at_level(logging.INFO, logger=SOURCES_LOGGER):
         source.start()

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import struct
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -70,24 +71,37 @@ DEFAULT_MAX_STREAMS = 64
 
 class _RateLimitedLog:
     """Per-reason log limiter: first ``first_n`` occurrences log, then every
-    ``every``-th. Keys are fixed reason strings, so the state stays bounded."""
+    ``every``-th. Keys are fixed reason strings, so the state stays bounded.
+
+    Locked because free-threading removed the guarantee this relied on: the
+    read-modify-write of ``_counts[reason]`` was atomic only by grace of the
+    GIL. Shared instances (``_module_log``) are now genuinely safe; the lock is
+    off the hot path, since ``should_log`` is only reached when something has
+    already gone wrong. Hot-path workers still get their OWN instance so they
+    never contend at all.
+    """
 
     def __init__(self, first_n: int = 5, every: int = 1000) -> None:
         self._first_n = first_n
         self._every = every
         self._counts: dict[str, int] = {}
+        self._lock = threading.Lock()
 
     def should_log(self, reason: str) -> bool:
-        n = self._counts.get(reason, 0) + 1
-        self._counts[reason] = n
+        with self._lock:
+            n = self._counts.get(reason, 0) + 1
+            self._counts[reason] = n
         return n <= self._first_n or n % self._every == 0
 
 
 # Unsupported payload-format words are logged once per distinct word, with a
 # hard cap on the tracking set so a flood of unique bad words stays bounded.
+# Mutated from every parse worker, so it is lock-guarded (off the hot path:
+# once per DISTINCT bad format word, not per packet).
 _UNSUPPORTED_WORDS_LOGGED: set[int] = set()
 _UNSUPPORTED_WORDS_CAP = 64
 _unsupported_cap_announced = False
+_unsupported_lock = threading.Lock()
 
 # Rate limiter for module-level (non-Interpreter) warnings; keyed per CIF bit
 # (<= 32 keys) so one noisy bit cannot silence warnings about another.
@@ -175,18 +189,20 @@ def parse_header(b: bytes) -> Header:
 
 def _log_unsupported_format(u: int, fields: dict[str, Any]) -> None:
     global _unsupported_cap_announced
-    if u in _UNSUPPORTED_WORDS_LOGGED:
-        return
-    if len(_UNSUPPORTED_WORDS_LOGGED) >= _UNSUPPORTED_WORDS_CAP:
-        if not _unsupported_cap_announced:
+    with _unsupported_lock:
+        if u in _UNSUPPORTED_WORDS_LOGGED:
+            return
+        if len(_UNSUPPORTED_WORDS_LOGGED) >= _UNSUPPORTED_WORDS_CAP:
+            if _unsupported_cap_announced:
+                return
             _unsupported_cap_announced = True
             logger.warning(
                 "seen %d distinct unsupported payload-format words; further "
                 "ones will not be logged",
                 _UNSUPPORTED_WORDS_CAP,
             )
-        return
-    _UNSUPPORTED_WORDS_LOGGED.add(u)
+            return
+        _UNSUPPORTED_WORDS_LOGGED.add(u)
     logger.warning(
         "unsupported data payload format 0x%016x: packing_method=%d rc_type=%d "
         "item_format=0b%s event_tag=%d channel_tag=%d packing_bits=%d "
@@ -383,6 +399,80 @@ def trim_data(b: bytes, hdr: Header, bytes_per_sample: int) -> tuple[bytes, int]
     return body[: num_samples * bytes_per_sample], num_samples
 
 
+KIND_DATA = "data"
+KIND_CONTEXT = "context"
+KIND_UNKNOWN = "unknown"
+
+
+class ParsedPacket:
+    """One datagram's STATELESS parse result — the unit handed from a parse
+    worker to the ordered assembly thread.
+
+    Slotted because one is allocated per packet at up to several hundred
+    thousand packets per second.
+    """
+
+    __slots__ = ("kind", "hdr", "ctx", "body", "oversized")
+
+    def __init__(
+        self,
+        kind: str,
+        hdr: Header,
+        ctx: dict[str, Any] | None = None,
+        body: bytes | None = None,
+        oversized: bool = False,
+    ) -> None:
+        self.kind = kind
+        self.hdr = hdr
+        self.ctx = ctx
+        self.body = body
+        self.oversized = oversized
+
+
+def parse_packet(raw: Any) -> ParsedPacket:
+    """Parse one datagram without touching ANY stream state.
+
+    This is the half of interpretation that shards across cores: header parse
+    (the single largest per-packet cost), context decode, and the data body
+    slice — whose bounds are header-driven and so need no context.
+
+    The body is deliberately NOT floored to a whole number of samples: that
+    needs ``bytes_per_sample`` from the stream's context, so ``assemble`` does
+    it. For the verified complex-float32 format the floor is a no-op
+    (8160 % 8 == 0), costing no second copy.
+
+    ``raw`` may be ``bytes`` or a ``memoryview`` into a receiver slab; the body
+    is always materialised as ``bytes`` so the slab can be recycled at once.
+    Raises ``ValueError`` on malformed input — callers guard and count.
+    """
+    hdr = parse_header(raw)
+
+    if hdr.packet_type == PACKET_TYPE_IF_CONTEXT:
+        return ParsedPacket(KIND_CONTEXT, hdr, ctx=decode_context(raw, hdr))
+
+    if hdr.packet_type == PACKET_TYPE_IF_DATA:
+        declared = hdr.packet_size * 4
+        if len(raw) < declared:
+            raise ValueError(
+                f"data packet truncated: {len(raw)} bytes < declared packet_size "
+                f"{hdr.packet_size} words ({declared} bytes)"
+            )
+        start = hdr.header_len
+        # clamp so a forged packet_size smaller than the header can never make
+        # the end precede the start (a negative end would slice from the tail)
+        end = max(
+            start, min(len(raw), declared) - (TRAILER_SIZE if hdr.has_trailer else 0)
+        )
+        # bytes() is a no-op when raw is already bytes, and is the copy that
+        # releases a receiver slab when it is a memoryview -- performed HERE, on
+        # a parse worker, rather than serialized on the receive thread
+        return ParsedPacket(
+            KIND_DATA, hdr, body=bytes(raw[start:end]), oversized=len(raw) > declared
+        )
+
+    return ParsedPacket(KIND_UNKNOWN, hdr)
+
+
 class Interpreter:
     """Parses raw packets into typed records; owns per-stream context.
 
@@ -412,8 +502,15 @@ class Interpreter:
         return self._contexts.get(stream_id)
 
     def process(self, raw: bytes) -> dict[str, Any] | None:
+        """Parse AND assemble one datagram — the single-threaded path.
+
+        Kept as the reference implementation and the contract the test suite
+        pins. The staged pipeline instead calls ``parse_packet`` on a worker and
+        ``assemble`` on the ordered thread; both routes share the same code, so
+        they cannot drift.
+        """
         try:
-            return self._process(raw)
+            parsed = parse_packet(raw)
         except Exception as exc:
             self.errors += 1
             if self._log.should_log("unparseable"):
@@ -428,21 +525,38 @@ class Interpreter:
                 )
             return None
 
-    def _process(self, raw: bytes) -> dict[str, Any] | None:
-        hdr = parse_header(raw)
-
-        if hdr.packet_type not in (PACKET_TYPE_IF_DATA, PACKET_TYPE_IF_CONTEXT):
+        if parsed.kind == KIND_UNKNOWN:
             self.dropped += 1
             if self._log.should_log("unknown-packet-type"):
                 logger.warning(
-                    "unhandled packet type %d; dropping packet", hdr.packet_type
+                    "unhandled packet type %d; dropping packet",
+                    parsed.hdr.packet_type,
                 )
             return None
 
-        # types 1 and 4 always carry a stream_id
-        stream_id = hdr.stream_id
+        try:
+            return self.assemble(parsed)
+        except Exception as exc:
+            self.errors += 1
+            if self._log.should_log("unparseable"):
+                logger.warning("dropping unassemblable datagram: %s", exc)
+            return None
 
-        if hdr.packet_type == PACKET_TYPE_IF_CONTEXT:
+    def assemble(self, parsed: ParsedPacket) -> dict[str, Any] | None:
+        """Apply per-stream STATE to a parsed packet — ordered, single-threaded.
+
+        This is everything the parse workers cannot do: adopting context,
+        enforcing the stream cap, detecting packet-counter gaps, and flooring
+        the body to whole samples. It must run on exactly one thread, in packet
+        arrival order, which is what the reorder ring guarantees.
+
+        Callers guard: ``process`` above, and the assembly thread's own
+        defense-in-depth wrapper.
+        """
+        hdr = parsed.hdr
+        stream_id = hdr.stream_id  # types 1 and 4 always carry one
+
+        if parsed.kind == KIND_CONTEXT:
             # a stream is tracked only once one of its contexts DECODES: a
             # garbage datagram that merely wears a plausible header can never
             # consume one of the max_streams slots and lock out real streams
@@ -459,7 +573,7 @@ class Interpreter:
                         self.max_streams,
                     )
                 return None
-            ctx = decode_context(raw, hdr)  # raises -> guard; no slot consumed
+            ctx = parsed.ctx
             # an unsupported context is still adopted and emitted: downstream
             # must know the stream is present-but-unsupported
             self._contexts[stream_id] = ctx
@@ -483,7 +597,8 @@ class Interpreter:
                     stream_id,
                 )
             return None
-        if ctx.get("supported") is False or ctx.get("bytes_per_sample") is None:
+        bytes_per_sample = ctx.get("bytes_per_sample")
+        if ctx.get("supported") is False or bytes_per_sample is None:
             self.dropped += 1
             if self._log.should_log("unsupported-data"):
                 logger.warning(
@@ -493,11 +608,17 @@ class Interpreter:
                 )
             return None
 
-        # trim BEFORE recording the counter: a truncated packet that raises
-        # here is dropped, and the NEXT packet must still see the counter
-        # discontinuity (gap_before=True) — advancing _last_counter first
-        # would silently erase the gap signal for the missing samples
-        body, _num_samples = trim_data(raw, hdr, ctx["bytes_per_sample"])
+        # floor to whole samples — the one part of the old trim_data that needs
+        # context. Usually exact (8160 % 8 == 0), so usually no second copy.
+        body = parsed.body
+        remainder = len(body) % bytes_per_sample
+        if remainder:
+            body = body[: len(body) - remainder]
+
+        # a packet that failed to PARSE never reaches here, so it never advances
+        # _last_counter — the next good packet still reports the discontinuity
+        # (gap_before=True) instead of the buffer silently stitching across the
+        # missing samples
         prev = self._last_counter.get(stream_id)
         gap_before = prev is not None and hdr.packet_counter != (prev + 1) % 16
         if gap_before and self._log.should_log("counter-gap"):

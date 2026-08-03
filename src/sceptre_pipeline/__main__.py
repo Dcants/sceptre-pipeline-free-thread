@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -26,23 +27,25 @@ from typing import Any, NamedTuple
 from .buffer import DEFAULT_FLUSH_FIELDS, BufferRouter, Emit
 from .interpreter import DEFAULT_MAX_STREAMS, Interpreter
 from .metrics import ThroughputMeter
-from .queues import BoundedRawQueue
+from .queues import BatchQueue
 from .recorder import (
     DEFAULT_LIVE_RECORD_MAX_BYTES,
     Recorder,
     default_recording_path,
 )
-from .runtime import DEFAULT_POLL_INTERVAL_S, Pipeline
-from .sources import LiveSource, ReplaySource
+from .runtime import DEFAULT_POLL_INTERVAL_S, Pipeline, default_parse_workers
+from .sources import DEFAULT_BATCH_SIZE, LiveSource, ReplaySource
 
 logger = logging.getLogger(__name__)
 
 # One second of the known 625 kHz Sceptre stream is a sensible default window.
 DEFAULT_MAX_SAMPLES = 625_000
 DEFAULT_MAX_AGE_S = 1.0
-# Raw-queue depth: worst-case memory when full is ~270 MB (8 KiB datagrams);
-# the stall time it absorbs scales inversely with the incoming stream rate.
-DEFAULT_QUEUE_SIZE = 32768
+# Raw-queue depth, in BATCHES (the queue carries batches, not packets, so the
+# handoff cost amortizes). 512 x 64 = the same 32768-packet depth as before;
+# worst-case memory when full is ~270 MB at 8 KiB datagrams, and the stall time
+# it absorbs scales inversely with the incoming stream rate.
+DEFAULT_QUEUE_SIZE = 512
 # DEFAULT_POLL_INTERVAL_S is imported from runtime so the CLI and library
 # defaults cannot drift.
 
@@ -66,6 +69,29 @@ def demo_emit(unit: dict[str, Any]) -> None:
         f"bandwidth_hz={context.get('bandwidth_hz')} "
         f"start_timestamp={unit['start_timestamp']}"
     )
+
+
+def _null_emit(unit: dict[str, Any]) -> None:
+    """Discard the unit — used by ``--quiet`` so benchmarks measure the
+    pipeline rather than console I/O."""
+
+
+def _warn_if_gil_enabled() -> None:
+    """Warn loudly when running on a build that still has the GIL.
+
+    The staged pipeline is CORRECT on a stock interpreter — it just cannot use
+    more than about one core, because the parse workers serialize. That is a
+    performance cliff severe enough to look like a bug, so say so rather than
+    letting it be discovered by benchmark.
+    """
+    if getattr(sys, "_is_gil_enabled", lambda: True)():
+        logger.warning(
+            "running on a GIL-enabled build (%s): the parse workers cannot run "
+            "in parallel, so throughput will be a fraction of what this "
+            "pipeline is designed for. Use a free-threaded interpreter "
+            "(python3.14t) for full performance.",
+            sys.version.split()[0],
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -135,13 +161,42 @@ def build_parser() -> argparse.ArgumentParser:
         "--queue-size",
         type=int,
         default=DEFAULT_QUEUE_SIZE,
-        help="bounded raw-queue capacity (default: %(default)s)",
+        help="bounded queue capacity in BATCHES (default: %(default)s)",
     )
     parser.add_argument(
         "--poll-interval",
         type=float,
         default=DEFAULT_POLL_INTERVAL_S,
-        help="Thread B dequeue poll interval, seconds (default: %(default)s)",
+        help="stage poll interval, seconds (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--parse-workers",
+        type=int,
+        default=None,
+        help=(
+            "stateless parse threads (default: min(4, cores//4) = "
+            f"{default_parse_workers()} here)"
+        ),
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help="packets per queue handoff (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--receiver",
+        choices=("auto", "portable", "mmsg"),
+        default="auto",
+        help=(
+            "receive strategy: mmsg uses Linux recvmmsg (one syscall per batch); "
+            "auto picks it when available (default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="do not print a line per emitted unit (for benchmarking)",
     )
     return parser
 
@@ -165,7 +220,7 @@ def _build_runtime(args: argparse.Namespace, emit: Emit = demo_emit) -> _Runtime
     ``LiveSource`` — without a subprocess.
     """
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=args.queue_size)
+    raw_queue = BatchQueue(maxsize=args.queue_size)
     interpreter = Interpreter(max_streams=args.max_streams)
     router = BufferRouter(
         emit=emit,
@@ -191,10 +246,23 @@ def _build_runtime(args: argparse.Namespace, emit: Emit = demo_emit) -> _Runtime
                 else default_recording_path(Path.cwd())
             )
         source = LiveSource(
-            args.host, args.port, raw_queue, stop, recorder=recorder
+            args.host,
+            args.port,
+            raw_queue,
+            stop,
+            recorder=recorder,
+            batch_size=args.batch_size,
+            poll_interval=args.poll_interval,
+            receiver=args.receiver,
         )
     else:
-        source = ReplaySource(args.replay, raw_queue, stop, pace=args.pace)
+        source = ReplaySource(
+            args.replay,
+            raw_queue,
+            stop,
+            pace=args.pace,
+            batch_size=args.batch_size,
+        )
 
     pipeline = Pipeline(
         source,
@@ -203,6 +271,7 @@ def _build_runtime(args: argparse.Namespace, emit: Emit = demo_emit) -> _Runtime
         router,
         stop,
         poll_interval=args.poll_interval,
+        parse_workers=args.parse_workers,
     )
     return _Runtime(pipeline, source, recorder, record_path)
 
@@ -217,14 +286,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--poll-interval must be > 0")
     if args.live and args.port is None:
         parser.error("--live requires --port")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be >= 1")
+    if args.parse_workers is not None and args.parse_workers < 1:
+        parser.error("--parse-workers must be >= 1")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    _warn_if_gil_enabled()
 
     # Wrap the demo consumer so every emitted unit is tallied on its way out;
     # the meter's summary logs at shutdown next to the "pipeline stopped" line.
-    meter = ThroughputMeter(demo_emit)
+    meter = ThroughputMeter(_null_emit if args.quiet else demo_emit)
     runtime = _build_runtime(args, emit=meter)
     pipeline = runtime.pipeline
     source = runtime.source

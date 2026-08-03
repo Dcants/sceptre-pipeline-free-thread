@@ -14,20 +14,32 @@ import threading
 import time
 from pathlib import Path
 
-from sceptre_pipeline.queues import SHUTDOWN, BoundedRawQueue
+from sceptre_pipeline.queues import SHUTDOWN, BatchQueue
 from sceptre_pipeline.recorder import Recorder, default_recording_path
 from sceptre_pipeline.sources import LiveSource, PacketSource, ReplaySource
 
 
-def _drain_until_shutdown(q: BoundedRawQueue, limit: int = 5000) -> list:
-    items = []
+def _drain_until_shutdown(q: BatchQueue, limit: int = 5000) -> list:
+    """Flatten every batch up to SHUTDOWN into one packet list."""
+    items: list = []
     for _ in range(limit):
-        item = q.get(timeout=2.0)
-        assert item is not None, "queue timed out before SHUTDOWN arrived"
-        if item is SHUTDOWN:
+        claimed = q.claim(timeout=2.0)
+        assert claimed is not None, "queue timed out before SHUTDOWN arrived"
+        _seq, batch = claimed
+        if batch is SHUTDOWN:
             return items
-        items.append(item)
+        items.extend(batch)
     raise AssertionError("SHUTDOWN never seen within item limit")
+
+
+def _drain_packets(q: BatchQueue) -> list:
+    """Every packet currently queued, sentinels excluded."""
+    items: list = []
+    while (claimed := q.claim(timeout=0.05)) is not None:
+        batch = claimed[1]
+        if batch is not SHUTDOWN:
+            items.extend(batch)
+    return items
 
 
 # --- ReplaySource ---------------------------------------------------------
@@ -39,7 +51,7 @@ def test_replay_source_is_a_packet_source() -> None:
 
 
 def test_replay_full_capture_then_shutdown(single_frequency_path, load_capture) -> None:
-    q = BoundedRawQueue(maxsize=4096)
+    q = BatchQueue(maxsize=4096)
     stop = threading.Event()
     source = ReplaySource(single_frequency_path, q, stop)
     source.start()
@@ -67,16 +79,16 @@ def test_replay_pace_sleeps_are_interrupted_by_stop(tmp_path) -> None:
     with path.open("wb") as file:
         pickle.dump(capture, file, protocol=pickle.HIGHEST_PROTOCOL)
 
-    q = BoundedRawQueue(maxsize=8)
+    q = BatchQueue(maxsize=8)
     stop = threading.Event()
     source = ReplaySource(path, q, stop, pace=True)
     t0 = time.monotonic()
     source.start()
-    assert q.get(timeout=2.0) == b"first"
+    assert q.claim(timeout=2.0)[1] == [b"first"]
 
     stop.set()
     # If pacing used an uninterruptible sleep, no SHUTDOWN would arrive for 30 s.
-    assert q.get(timeout=2.0) is SHUTDOWN
+    assert q.claim(timeout=2.0)[1] is SHUTDOWN
     source.stop()
     assert time.monotonic() - t0 < 10.0
 
@@ -89,11 +101,11 @@ def test_replay_missing_or_corrupt_capture_still_signals_shutdown(
     corrupt.write_bytes(b"this is not a pickle")
 
     for bad_path in (tmp_path / "missing.pkl", corrupt):
-        q = BoundedRawQueue(maxsize=8)
+        q = BatchQueue(maxsize=8)
         source = ReplaySource(bad_path, q, threading.Event())
         with caplog.at_level(logging.ERROR, logger="sceptre_pipeline.sources"):
             source.start()
-            assert q.get(timeout=2.0) is SHUTDOWN, f"no SHUTDOWN for {bad_path.name}"
+            assert q.claim(timeout=2.0)[1] is SHUTDOWN, f"no SHUTDOWN for {bad_path.name}"
         source.stop()
 
     assert sum(
@@ -161,10 +173,12 @@ def test_default_recording_path(tmp_path) -> None:
 
 def test_live_source_recorder_unaffected_by_queue_overflow() -> None:
     """Forced raw_queue overflow must not reduce recorder contents."""
-    q = BoundedRawQueue(maxsize=2)
+    # batch_size=1 so 20 small datagrams still overflow a 2-deep batch queue;
+    # with the default 64 they would arrive as a single batch and never drop
+    q = BatchQueue(maxsize=2)
     recorder = Recorder()
     stop = threading.Event()
-    source = LiveSource("127.0.0.1", 0, q, stop, recorder=recorder)
+    source = LiveSource("127.0.0.1", 0, q, stop, recorder=recorder, batch_size=1)
     source.start()
     try:
         assert source.ready.wait(2.0), "LiveSource never bound its socket"
@@ -182,10 +196,11 @@ def test_live_source_recorder_unaffected_by_queue_overflow() -> None:
         source.stop()
 
     received = len(recorder)
+    queued = _drain_packets(q)
     # loopback should deliver comfortably more than the queue can hold
     assert received >= 10
     # every received packet was recorded: recorder count == queue drops + queue depth
-    assert received == q.dropped + len(q)
+    assert received == q.dropped + len(queued)
     assert q.dropped > 0, "test did not force an overflow"
     recorded_payloads = {p[3] for p in recorder.packets}
     assert recorded_payloads <= set(payloads)

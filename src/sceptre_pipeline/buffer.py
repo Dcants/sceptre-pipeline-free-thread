@@ -64,10 +64,57 @@ logger = logging.getLogger(__name__)
 DEFAULT_FLUSH_FIELDS = ("rf_hz", "sample_rate_hz", "component_dtype", "is_complex")
 
 Emit = Callable[[dict[str, Any]], None]
+Deliver = Callable[[dict[str, Any]], None]
+
+
+def convert_unit(pending: dict[str, Any]) -> dict[str, Any]:
+    """Turn a closed window into the emitted unit. Pure — safe on any thread.
+
+    The conversion order is mandatory: ``astype(np.float32)`` byteswaps to
+    native FIRST, then ``.view(np.complex64)`` pairs I,Q. ``view`` never swaps
+    bytes, so viewing big-endian components directly would yield NaN/garbage
+    with no exception raised.
+
+    This is the expensive half of a flush — a multi-megabyte join plus a
+    byteswap — which is why the staged pipeline runs it on its own thread
+    rather than stalling the ordered assembly thread for milliseconds.
+    """
+    arr = np.frombuffer(
+        b"".join(pending["chunks"]), dtype=pending["component_dtype"]
+    ).astype(np.float32)
+    if pending["is_complex"]:
+        arr = arr.view(np.complex64)
+    stream_id = pending["stream_id"]
+    component_dtype = pending["component_dtype"]
+    is_complex = pending["is_complex"]
+    bytes_per_sample = pending["bytes_per_sample"]
+    return {
+        "samples": arr,
+        "context": pending["context"],
+        "start_timestamp": pending["start_timestamp"],
+        "num_samples": pending["num_samples"],
+        "stream_id": stream_id,
+        "component_dtype": component_dtype,
+        "is_complex": is_complex,
+        "bytes_per_sample": bytes_per_sample,
+        "metadata": {
+            "stream_id": stream_id,
+            "component_dtype": component_dtype,
+            "is_complex": is_complex,
+            "bytes_per_sample": bytes_per_sample,
+        },
+    }
 
 
 class IngestBuffer:
-    """Accumulates one stream's data records; emits converted windows."""
+    """Accumulates one stream's data records; emits converted windows.
+
+    ``deliver`` is the seam that lets conversion move off this thread. It
+    receives a CLOSED window (chunks not yet joined); the default converts it
+    inline and calls ``emit``, which is the single-threaded behaviour. The
+    staged pipeline passes a ``deliver`` that hands the window to the
+    convert/emit thread instead.
+    """
 
     def __init__(
         self,
@@ -76,8 +123,10 @@ class IngestBuffer:
         max_age_s: float,
         stream_id: int | None = None,
         flush_fields: Iterable[str] = DEFAULT_FLUSH_FIELDS,
+        deliver: Deliver | None = None,
     ) -> None:
         self._emit = emit
+        self._deliver = deliver if deliver is not None else self._convert_and_emit
         self._max_samples = max_samples
         self._max_age_s = max_age_s
         self._stream_id = stream_id
@@ -95,6 +144,10 @@ class IngestBuffer:
         self._inert = False  # True while the adopted context is unsupported
         self.dropped = 0  # data records dropped (cold start / inert / unusable)
         self._log = _RateLimitedLog()
+
+    def _convert_and_emit(self, pending: dict[str, Any]) -> None:
+        """Default delivery: convert on this thread, then emit."""
+        self._emit(convert_unit(pending))
 
     def push(self, record: dict[str, Any] | None) -> None:
         """Route one interpreter record (None, from a dropped packet, is a no-op)."""
@@ -213,16 +266,29 @@ class IngestBuffer:
             self.flush()
 
     def flush(self) -> None:
-        """Convert the open window once and emit it; keep the context."""
+        """Close the open window and deliver it; keep the context.
+
+        Closing (cheap: snapshot the chunk list and reset) is separated from
+        conversion (expensive: a multi-megabyte join, byteswap and view) so the
+        staged pipeline can hand conversion to another thread. The default
+        ``deliver`` converts inline, which is what the single-threaded path and
+        the whole test suite exercise.
+        """
+        pending = self._close_window()
+        if pending is not None:
+            self._deliver(pending)
+
+    def _close_window(self) -> dict[str, Any] | None:
+        """Snapshot the open window and reset accumulation. Returns None if empty.
+
+        Accumulation is reset BEFORE the window is delivered, so a failure
+        downstream can never leave the same window re-emittable. The context is
+        KEPT, so the very next data packet is accepted immediately.
+        """
         if not self._chunks:
-            return
-        raw = b"".join(self._chunks)
-        # mandatory order: byteswap to native via astype FIRST, then pair I,Q
-        arr = np.frombuffer(raw, dtype=self._component_dtype).astype(np.float32)
-        if self._is_complex:
-            arr = arr.view(np.complex64)
-        unit = {
-            "samples": arr,
+            return None
+        pending = {
+            "chunks": self._chunks,
             "context": self._current_context,
             "start_timestamp": self._start_timestamp,
             "num_samples": self._num_samples,
@@ -230,16 +296,7 @@ class IngestBuffer:
             "component_dtype": self._component_dtype,
             "is_complex": self._is_complex,
             "bytes_per_sample": self._bytes_per_sample,
-            "metadata": {
-                "stream_id": self._stream_id,
-                "component_dtype": self._component_dtype,
-                "is_complex": self._is_complex,
-                "bytes_per_sample": self._bytes_per_sample,
-            },
         }
-        # reset accumulation BEFORE emitting (an emit failure must not leave
-        # the window re-emittable); the context is KEPT so the next data
-        # packet is accepted immediately
         self._chunks = []
         self._num_samples = 0
         self._component_dtype = None
@@ -247,7 +304,7 @@ class IngestBuffer:
         self._is_complex = None
         self._start_timestamp = None
         self._first_arrival = None
-        self._emit(unit)
+        return pending
 
 
 class BufferRouter:
@@ -265,8 +322,10 @@ class BufferRouter:
         max_age_s: float,
         flush_fields: Iterable[str] = DEFAULT_FLUSH_FIELDS,
         max_streams: int = DEFAULT_MAX_STREAMS,
+        deliver: Deliver | None = None,
     ) -> None:
         self._emit = emit
+        self._deliver = deliver
         self._max_samples = max_samples
         self._max_age_s = max_age_s
         self._flush_fields = tuple(flush_fields)
@@ -274,6 +333,15 @@ class BufferRouter:
         self._buffers: dict[int | None, IngestBuffer] = {}
         self.dropped = 0  # records dropped: new streams beyond max_streams
         self._log = _RateLimitedLog()
+
+    def set_deliver(self, deliver: Deliver | None) -> None:
+        """Redirect closed windows (e.g. to a convert thread) before any flow.
+
+        Call before the first record is pushed — buffers capture this at
+        creation. Forgetting is benign: delivery falls back to converting inline
+        on the calling thread, which is slower but equally correct.
+        """
+        self._deliver = deliver
 
     def push(self, record: dict[str, Any] | None) -> None:
         if record is None:
@@ -297,6 +365,7 @@ class BufferRouter:
                 max_age_s=self._max_age_s,
                 stream_id=sid,
                 flush_fields=self._flush_fields,
+                deliver=self._deliver,
             )
             self._buffers[sid] = buf
         buf.push(record)

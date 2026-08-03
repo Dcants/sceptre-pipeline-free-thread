@@ -1,14 +1,32 @@
-"""Packet sources (Thread A): live UDP socket or offline pickle replay.
+"""Packet sources (the receive thread): live UDP socket or offline pickle replay.
 
-A source pushes raw packet bytes onto the bounded ``raw_queue`` — dumb and
-fast; it never parses. ``ReplaySource`` additionally enqueues ``SHUTDOWN`` at
-end-of-stream so the consumer (Thread B) can flush its final window and exit.
+A source pushes BATCHES of raw packet bytes onto the bounded ``BatchQueue`` —
+dumb and fast; it never parses. Batching is load-bearing: see ``queues`` for the
+measurement showing that per-packet handoffs get *worse* once the GIL is gone.
+
+Receive strategy, measured rather than assumed:
+
+* ``settimeout(0.5)`` — what this module used to do — costs **1539 ns/packet**,
+  because CPython's ``sock_call_ex`` runs ``internal_select()`` before every
+  operation on a socket with a positive timeout. That is a third of the entire
+  receive budget spent on an extra syscall per packet.
+* A NON-BLOCKING socket has ``sock_timeout == 0``, so that pre-select is skipped
+  entirely and ``recv`` runs at full blocking speed. We then pay one ``select``
+  only when the socket is actually dry — which is exactly when there is CPU to
+  spare. Measured at ~91% of plain blocking recv, versus 67% for ``settimeout``.
+
+That single change also gives prompt shutdown (the stop Event is observed every
+``poll_interval`` while idle) and bounded batch latency at low packet rates (a
+partial batch is enqueued the moment the socket dries up, instead of waiting for
+64 packets that may be a hundred milliseconds away).
 """
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import pickle
+import select
 import socket
 import sys
 import threading
@@ -16,7 +34,7 @@ import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from .queues import SHUTDOWN, BoundedRawQueue
+from .queues import SHUTDOWN, BatchQueue
 from .recorder import Recorder
 
 logger = logging.getLogger(__name__)
@@ -25,48 +43,325 @@ _JOIN_TIMEOUT_S = 2.0
 
 DEFAULT_RCVBUF_BYTES = 8 * 1024 * 1024
 """Default SO_RCVBUF request. The OS default (~64 KiB Windows / ~208 KiB
-Linux) holds only 8-25 packets at the stream's ~5 MB/s, so any Thread-B stall
-drops packets in the kernel where ``raw_queue.dropped`` cannot count them."""
+Linux) holds only 8-25 packets at the stream's ~5 MB/s, so any downstream stall
+drops packets in the kernel where ``BatchQueue.dropped`` cannot count them."""
+
+DEFAULT_BATCH_SIZE = 64
+"""Packets per queue handoff. Amortizes the queue's lock and condition-variable
+handshake from ~750 ns/packet to ~12 ns/packet."""
+
+DEFAULT_POLL_INTERVAL_S = 0.1
+
+MSG_DONTWAIT = 0x40  # Linux
 
 
 class PacketSource(ABC):
-    """A producer of raw packet bytes running in its own thread."""
+    """A producer of raw packet BATCHES running in its own thread."""
 
     @abstractmethod
     def start(self) -> None:
-        """Start producing packets on a background thread."""
+        """Start producing batches on a background thread."""
 
     @abstractmethod
     def stop(self) -> None:
         """Signal the source to stop and join its thread."""
 
 
+# --------------------------------------------------------------------------- #
+# Receivers                                                                     #
+# --------------------------------------------------------------------------- #
+
+
+class Receiver(ABC):
+    """How a live source pulls datagrams. Two implementations; see module docs."""
+
+    @abstractmethod
+    def bind(self, host: str, port: int, rcvbuf_bytes: int) -> tuple[str, int]:
+        """Bind and return the actual (host, port); resolves port 0 for tests."""
+
+    @abstractmethod
+    def drain(self, max_packets: int, out: list) -> int:
+        """Append up to ``max_packets`` datagrams without blocking. Returns the count."""
+
+    @abstractmethod
+    def wait(self, timeout: float) -> None:
+        """Block until the socket is readable or ``timeout`` elapses."""
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+    @property
+    @abstractmethod
+    def granted_rcvbuf(self) -> int | None: ...
+
+
+class _SocketReceiver(Receiver):
+    """Shared bind/SO_RCVBUF handling for both receive strategies."""
+
+    def __init__(self, with_addr: bool = False, bufsize: int = 65535) -> None:
+        self._with_addr = with_addr
+        self._bufsize = bufsize
+        self._sock: socket.socket | None = None
+        self._granted: int | None = None
+
+    @property
+    def granted_rcvbuf(self) -> int | None:
+        return self._granted
+
+    @property
+    def sock(self) -> socket.socket | None:
+        return self._sock
+
+    def bind(self, host: str, port: int, rcvbuf_bytes: int) -> tuple[str, int]:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock = sock
+        self._configure_rcvbuf(sock, rcvbuf_bytes)
+        sock.bind((host, port))
+        # non-blocking: this is what removes CPython's per-packet internal_select
+        sock.setblocking(False)
+        return sock.getsockname()
+
+    def _configure_rcvbuf(self, sock: socket.socket, rcvbuf_bytes: int) -> int | None:
+        """Request a large kernel receive buffer; read back and log the grant.
+
+        Never fails the source: a refused or clamped set logs a warning and the
+        loop keeps running with whatever the kernel granted. Linux caps the
+        request at ``net.core.rmem_max`` (and reports a doubled value); Windows
+        honors it directly.
+        """
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf_bytes)
+        except (OSError, OverflowError, TypeError) as exc:
+            # CPython raises TypeError/OverflowError (not OSError) for values
+            # outside C-int range (>= 2**31)
+            logger.warning("could not set SO_RCVBUF to %d: %s", rcvbuf_bytes, exc)
+        granted: int | None = None
+        try:
+            granted = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        except OSError as exc:
+            logger.warning("could not read back SO_RCVBUF: %s", exc)
+        # Linux getsockopt reports DOUBLE the effective buffer, so an honored
+        # request reads back as 2x; other platforms echo the set value.
+        honored_floor = rcvbuf_bytes * (2 if sys.platform.startswith("linux") else 1)
+        if granted is not None and granted < honored_floor:
+            logger.warning(
+                "SO_RCVBUF clamped: requested %d, granted %d "
+                "(on Linux, raise net.core.rmem_max to honor the request)",
+                rcvbuf_bytes,
+                granted,
+            )
+        elif granted is not None:
+            logger.info("SO_RCVBUF requested %d, granted %d", rcvbuf_bytes, granted)
+        self._granted = granted
+        return granted
+
+    def wait(self, timeout: float) -> None:
+        if self._sock is None:
+            return
+        try:
+            select.select([self._sock], (), (), timeout)
+        except (OSError, ValueError):
+            # socket closed underneath us during shutdown
+            pass
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+
+class PortableReceiver(_SocketReceiver):
+    """Non-blocking drain. Works everywhere; the only option on Windows."""
+
+    def drain(self, max_packets: int, out: list) -> int:
+        sock = self._sock
+        if sock is None:
+            return 0
+        bufsize = self._bufsize
+        count = 0
+        if self._with_addr:
+            recvfrom = sock.recvfrom
+            while count < max_packets:
+                try:
+                    out.append(recvfrom(bufsize))
+                except (BlockingIOError, InterruptedError):
+                    break
+                count += 1
+        else:
+            recv = sock.recv
+            while count < max_packets:
+                try:
+                    out.append(recv(bufsize))
+                except (BlockingIOError, InterruptedError):
+                    break
+                count += 1
+        return count
+
+
+class MmsgReceiver(_SocketReceiver):
+    """Linux ``recvmmsg(2)``: ONE syscall receives up to ``vlen`` datagrams.
+
+    Receive is otherwise the largest per-packet cost and it is almost entirely
+    syscall overhead, so amortizing it across a batch is the single biggest
+    lever available on the target host.
+
+    Datagrams are copied out of the reusable slab into ``bytes`` here rather
+    than handed downstream as views into it. A zero-copy slab pool would save
+    roughly one 8 KiB memcpy per packet, but it would make slab lifetime depend
+    on how long a window holds its chunks — and once the syscall is amortized
+    this thread is no longer the bottleneck, so the copy buys simplicity for
+    something we do not need.
+
+    Availability is checked at construction; callers fall back to
+    ``PortableReceiver``.
+    """
+
+    class _IOVec(ctypes.Structure):
+        _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+    class _MsgHdr(ctypes.Structure):
+        _fields_ = [
+            ("msg_name", ctypes.c_void_p),
+            ("msg_namelen", ctypes.c_uint32),
+            ("msg_iov", ctypes.c_void_p),
+            ("msg_iovlen", ctypes.c_size_t),
+            ("msg_control", ctypes.c_void_p),
+            ("msg_controllen", ctypes.c_size_t),
+            ("msg_flags", ctypes.c_int),
+        ]
+
+    class _MMsgHdr(ctypes.Structure):
+        pass
+
+    @staticmethod
+    def available() -> bool:
+        """True if this platform can use recvmmsg."""
+        if not sys.platform.startswith("linux"):
+            return False
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            return hasattr(libc, "recvmmsg")
+        except OSError:
+            return False
+
+    def __init__(self, vlen: int = 64, bufsize: int = 65535) -> None:
+        super().__init__(with_addr=False, bufsize=bufsize)
+        if not self.available():
+            raise OSError("recvmmsg is not available on this platform")
+        self._vlen = vlen
+        self._libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        self._libc.recvmmsg.restype = ctypes.c_int
+        self._libc.recvmmsg.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        self._MMsgHdr._fields_ = [
+            ("msg_hdr", self._MsgHdr),
+            ("msg_len", ctypes.c_uint),
+        ]
+
+        self._slab = (ctypes.c_char * (vlen * bufsize))()
+        self._view = memoryview(self._slab).cast("B")
+        self._iovecs = (self._IOVec * vlen)()
+        self._msgs = (self._MMsgHdr * vlen)()
+        base = ctypes.addressof(self._slab)
+        for index in range(vlen):
+            self._iovecs[index].iov_base = base + index * bufsize
+            self._iovecs[index].iov_len = bufsize
+            hdr = self._msgs[index].msg_hdr
+            hdr.msg_name = None
+            hdr.msg_namelen = 0
+            hdr.msg_iov = ctypes.addressof(self._iovecs[index])
+            hdr.msg_iovlen = 1
+            hdr.msg_control = None
+            hdr.msg_controllen = 0
+            hdr.msg_flags = 0
+
+    def drain(self, max_packets: int, out: list) -> int:
+        sock = self._sock
+        if sock is None:
+            return 0
+        want = min(max_packets, self._vlen)
+        received = self._libc.recvmmsg(
+            sock.fileno(), ctypes.addressof(self._msgs), want, MSG_DONTWAIT, None
+        )
+        if received <= 0:
+            return 0
+        view = self._view
+        bufsize = self._bufsize
+        append = out.append
+        for index in range(received):
+            offset = index * bufsize
+            append(bytes(view[offset : offset + self._msgs[index].msg_len]))
+        return received
+
+
+def make_receiver(
+    kind: str = "auto", with_addr: bool = False, vlen: int = DEFAULT_BATCH_SIZE
+) -> Receiver:
+    """Choose a receive strategy.
+
+    ``auto`` prefers recvmmsg on Linux and falls back to the portable drain
+    everywhere else — and whenever addresses are needed, since recording wants
+    the peer address per packet and is a debug path, not the throughput path.
+    """
+    if kind == "portable" or (kind == "auto" and (with_addr or not MmsgReceiver.available())):
+        return PortableReceiver(with_addr=with_addr)
+    if kind == "mmsg" and with_addr:
+        raise ValueError("--receiver mmsg cannot be combined with --record")
+    try:
+        return MmsgReceiver(vlen=vlen)
+    except OSError as exc:
+        if kind == "mmsg":
+            raise
+        logger.info("recvmmsg unavailable (%s); using the portable receiver", exc)
+        return PortableReceiver(with_addr=with_addr)
+
+
+# --------------------------------------------------------------------------- #
+# Sources                                                                       #
+# --------------------------------------------------------------------------- #
+
+
 class LiveSource(PacketSource):
     """Receive UDP datagrams and fan them out to two independent sinks:
 
-    1. ``raw_queue.put(data)`` — bounded and lossy (the live path), and
+    1. ``batch_queue.put(batch)`` — bounded and lossy (the live path), and
     2. ``recorder.append(...)`` — lossless up to its hard cap, if provided.
 
-    A ``raw_queue`` overflow can never cost the recorder a packet.
+    A ``batch_queue`` overflow can never cost the recorder a packet.
     """
 
     def __init__(
         self,
         host: str,
         port: int,
-        raw_queue: BoundedRawQueue,
+        batch_queue: BatchQueue,
         stop: threading.Event,
         recorder: Recorder | None = None,
         buffer_size: int = 65535,
         rcvbuf_bytes: int = DEFAULT_RCVBUF_BYTES,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+        poll_interval: float = DEFAULT_POLL_INTERVAL_S,
+        receiver: str = "auto",
     ) -> None:
         self._host = host
         self._port = port
-        self._raw_queue = raw_queue
+        self._queue = batch_queue
         self._stop = stop
         self._recorder = recorder
         self._buffer_size = buffer_size
         self._rcvbuf_bytes = rcvbuf_bytes
+        self._batch_size = batch_size
+        self._poll_interval = poll_interval
+        self._receiver_kind = receiver
+        self._receiver: Receiver | None = None
         self._thread: threading.Thread | None = None
         self.failed = False
         """Set True if the recv loop aborted on a socket error (e.g. bind failure)."""
@@ -76,6 +371,8 @@ class LiveSource(PacketSource):
         """The actual (host, port) bound — resolves port 0 for tests."""
         self.granted_rcvbuf: int | None = None
         """SO_RCVBUF the kernel actually granted (None until the socket opens)."""
+        self.packets = 0
+        """Datagrams handed to the queue (single-writer: this thread)."""
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -88,105 +385,94 @@ class LiveSource(PacketSource):
         if self._thread is not None:
             self._thread.join(timeout=_JOIN_TIMEOUT_S)
 
-    def _configure_rcvbuf(self, sock: socket.socket) -> int | None:
-        """Request a large kernel receive buffer; read back and log the grant.
-
-        Never fails the source: a refused or clamped set logs a warning and
-        the loop keeps running with whatever the kernel granted. Linux caps
-        the request at ``net.core.rmem_max`` (and reports a doubled value);
-        Windows honors it directly.
-        """
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self._rcvbuf_bytes)
-        except (OSError, OverflowError, TypeError) as exc:
-            # CPython raises TypeError/OverflowError (not OSError) for values
-            # outside C-int range (>= 2**31)
-            logger.warning(
-                "could not set SO_RCVBUF to %d: %s", self._rcvbuf_bytes, exc
-            )
-        granted: int | None = None
-        try:
-            granted = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-        except OSError as exc:
-            logger.warning("could not read back SO_RCVBUF: %s", exc)
-        # Linux getsockopt reports DOUBLE the effective buffer, so an honored
-        # request reads back as 2x; other platforms echo the set value.
-        honored_floor = self._rcvbuf_bytes * (
-            2 if sys.platform.startswith("linux") else 1
-        )
-        if granted is not None and granted < honored_floor:
-            logger.warning(
-                "SO_RCVBUF clamped: requested %d, granted %d "
-                "(on Linux, raise net.core.rmem_max to honor the request)",
-                self._rcvbuf_bytes,
-                granted,
-            )
-        elif granted is not None:
-            logger.info(
-                "SO_RCVBUF requested %d, granted %d", self._rcvbuf_bytes, granted
-            )
-        self.granted_rcvbuf = granted
-        return granted
-
     def _run(self) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        recording = self._recorder is not None
+        receiver = make_receiver(
+            self._receiver_kind, with_addr=recording, vlen=self._batch_size
+        )
+        self._receiver = receiver
+        batch: list = []
         try:
-            with sock:
-                self._configure_rcvbuf(sock)
-                try:
-                    sock.bind((self._host, self._port))
-                    self.bound_address = sock.getsockname()
-                finally:
-                    self.ready.set()
-                # short timeout so the loop observes the stop Event promptly
-                sock.settimeout(0.5)
-                logger.info("LiveSource listening on %s:%s", *self.bound_address)
-                while not self._stop.is_set():
-                    try:
-                        data, addr = sock.recvfrom(self._buffer_size)
-                    except socket.timeout:
-                        continue
-                    self._raw_queue.put(data)
-                    if self._recorder is not None:
-                        self._recorder.append(time.time_ns(), addr, data)
+            try:
+                self.bound_address = receiver.bind(
+                    self._host, self._port, self._rcvbuf_bytes
+                )
+                self.granted_rcvbuf = receiver.granted_rcvbuf
+            finally:
+                self.ready.set()
+            logger.info(
+                "LiveSource listening on %s:%s via %s",
+                *self.bound_address,
+                type(receiver).__name__,
+            )
+
+            queue = self._queue
+            batch_size = self._batch_size
+            stop = self._stop
+            recorder = self._recorder
+            while not stop.is_set():
+                count = receiver.drain(batch_size, batch)
+                if count:
+                    if recording:
+                        now = time.time_ns()
+                        for data, addr in batch:
+                            recorder.append(now, addr, data)
+                        batch = [item[0] for item in batch]
+                    self.packets += count
+                    queue.put(batch)
+                    batch = []
+                else:
+                    # nothing to read: this is the ONLY place we pay a select,
+                    # and it doubles as the stop-Event poll
+                    receiver.wait(self._poll_interval)
         except OSError:
             self.failed = True
             logger.exception("LiveSource socket error; source stopped")
         finally:
+            # hand over whatever is half-collected, THEN signal end-of-stream so
+            # the ordered assembly stage flushes after every real packet
+            if batch:
+                if recording and batch and isinstance(batch[0], tuple):
+                    batch = [item[0] for item in batch]
+                self._queue.put(batch)
+            self._queue.put(SHUTDOWN)
+            receiver.close()
             if self._recorder is not None:
                 logger.info(
                     "LiveSource stopped (queue drops: %d; recorder: %d packets, "
                     "%d bytes, capped=%s)",
-                    self._raw_queue.dropped,
+                    self._queue.dropped,
                     len(self._recorder),
                     self._recorder.total_bytes,
                     self._recorder.capped,
                 )
             else:
                 logger.info(
-                    "LiveSource stopped (queue drops so far: %d)",
-                    self._raw_queue.dropped,
+                    "LiveSource stopped (queue drops so far: %d)", self._queue.dropped
                 )
 
 
 class ReplaySource(PacketSource):
-    """Replay a recorded ``.pkl`` capture into the raw queue.
+    """Replay a recorded ``.pkl`` capture into the batch queue.
 
     With ``pace=True``, sleeps by the recorded ``ts_ns`` deltas (interruptible
-    via the stop Event). Enqueues ``SHUTDOWN`` when the capture is exhausted.
+    via the stop Event) and emits each packet as its own batch so pacing is not
+    quantised by the batch size. Enqueues ``SHUTDOWN`` when exhausted.
     """
 
     def __init__(
         self,
         path: Path | str,
-        raw_queue: BoundedRawQueue,
+        batch_queue: BatchQueue,
         stop: threading.Event,
         pace: bool = False,
+        batch_size: int = DEFAULT_BATCH_SIZE,
     ) -> None:
         self._path = Path(path)
-        self._raw_queue = raw_queue
+        self._queue = batch_queue
         self._stop = stop
         self._pace = pace
+        self._batch_size = batch_size
         self._thread: threading.Thread | None = None
         self.failed = False
         """Set True if replay aborted (missing/corrupt capture). SHUTDOWN is
@@ -204,6 +490,7 @@ class ReplaySource(PacketSource):
             self._thread.join(timeout=_JOIN_TIMEOUT_S)
 
     def _run(self) -> None:
+        batch: list[bytes] = []
         try:
             # pickle is safe here: only locally produced captures with the fixed
             # recorder schema are replayed (see recorder module docstring).
@@ -219,14 +506,23 @@ class ReplaySource(PacketSource):
                 if self._pace and prev_ts_ns is not None:
                     delta_s = (ts_ns - prev_ts_ns) / 1e9
                     # Event.wait doubles as an interruptible sleep
-                    if delta_s > 0 and self._stop.wait(delta_s):
-                        break
+                    if delta_s > 0:
+                        if batch:  # never hold packets across a pacing sleep
+                            self._queue.put(batch)
+                            batch = []
+                        if self._stop.wait(delta_s):
+                            break
                 prev_ts_ns = ts_ns
-                self._raw_queue.put(packet[3])
+                batch.append(packet[3])
+                if len(batch) >= self._batch_size:
+                    self._queue.put(batch)
+                    batch = []
         except Exception:
             self.failed = True
             logger.exception("ReplaySource failed replaying %s", self._path)
         finally:
+            if batch:
+                self._queue.put(batch)
             # ALWAYS signal end-of-stream — even on a bad/corrupt capture —
-            # so Thread B flushes and exits instead of polling forever.
-            self._raw_queue.put(SHUTDOWN)
+            # so the pipeline flushes and exits instead of polling forever.
+            self._queue.put(SHUTDOWN)

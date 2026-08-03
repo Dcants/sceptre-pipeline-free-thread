@@ -1,7 +1,9 @@
 # Free-threaded staged ingest pipeline — design
 
 **Date:** 2026-08-03
-**Status:** proposed
+**Status:** approved; amended after end-to-end baseline measurement (see §1a)
+**Target host:** Ubuntu 24.04.4 LTS, 192 cores, Sceptre and pipeline co-resident
+**Dev host:** Windows 11, 16 cores — ratios transfer, absolute numbers do not
 **Goal:** raise sustained ingest throughput past the ~90 MS/s single-core ceiling
 by running the pipeline on free-threaded CPython 3.14t, with the stateless work
 sharded across cores.
@@ -46,6 +48,73 @@ counter-gap detector and window accumulator both assume arrival order.
 before every operation on a socket with a positive timeout — an extra syscall per
 packet. The current `LiveSource` sets `settimeout(0.5)` so it can observe its stop
 Event. Measured cost: 1539 ns/packet, 4669 vs 3130 ns. Thread A must not use it.
+
+## 1a. End-to-end baseline (measured after the spec was drafted)
+
+Running the **unmodified** pipeline against a real UDP load (`udp_blast.py`,
+2 senders, steady-state window) on the 16-core dev box:
+
+| Build | Throughput | Where loss occurs |
+|---|---|---|
+| 3.13, GIL on | **32 MS/s** (range 23–41) | kernel socket buffer — `raw_queue.dropped == 0` |
+| 3.14t, GIL off | **83 MS/s** | `raw_queue.dropped` = 336k in 3 s |
+
+Two findings amend the design:
+
+**Thread A was being starved, not merely serialized.** Under the GIL, Thread A
+only ran while inside the recv syscall, so overflow happened in the *kernel*,
+invisible to every counter the pipeline has. This is why the GIL run reports zero
+queue drops while delivering a third of the throughput. Free-threading alone
+therefore buys 2.6x here — more than the 1.7x predicted in §1 — but see below.
+
+**Per-packet queue operations get WORSE without the GIL.** Thread B costs
+6682 ns/packet measured in isolation but ~12300 ns/packet in situ. The gap is
+contention on the shared `Condition` and `deque`: with the GIL, `notify()` on
+every `put` was cheap; without it, two hot threads hammering one mutex produce
+real lock contention and cache-line ping-pong. This *strengthens* the case for
+batching — one queue operation per 64 packets rather than per packet — and it is
+the single most important reason the naive port underperforms its microbenchmark.
+
+**Consequence for §2:** the batch queue is not merely a latency optimization, it
+is load-bearing for throughput. Any design that keeps a per-packet handoff
+between two free-threaded stages will underperform.
+
+## 1b. Linux receive fast path
+
+The target is Ubuntu, which makes `recvmmsg(2)` available: one syscall receives
+up to `vlen` datagrams. Receive is currently the largest per-packet cost
+(~2200–2500 ns, essentially all syscall), so batching it should cut Thread A to a
+few hundred ns/packet and move the bottleneck to the ordered assembly stage.
+
+The receive stage is therefore built behind a small interface with two
+implementations:
+
+- `PortableReceiver` — non-blocking drain + `select()` when dry (§2). Works
+  everywhere; the only option on Windows. This is what gets verified on the dev
+  box.
+- `MmsgReceiver` — `recvmmsg` via `ctypes`, `MSG_DONTWAIT`, into a preallocated
+  slab of `vlen × 65536` bytes with a reusable `iovec`/`mmsghdr` array.
+  Selected automatically when the symbol resolves and the platform is Linux;
+  `--receiver portable|mmsg|auto` forces the choice.
+
+**Zero-copy split:** `MmsgReceiver` hands the slab plus per-message lengths to
+the batch queue without copying. The per-packet `bytes()` copy happens in the
+**parse workers**, where it is sharded across cores instead of serialized on
+Thread A. Slabs are recycled through a free pool once a worker has copied out of
+them, so memory stays bounded and independent of window length.
+
+**Verification risk, stated plainly:** `MmsgReceiver` cannot be exercised on the
+Windows dev box. It ships behind runtime detection with automatic fallback to
+`PortableReceiver`, and is covered by tests that run only on Linux. It must be
+validated on the target host (or in a Linux container) before being trusted; the
+portable path is the default until it is.
+
+## 1c. Worker pool sizing
+
+`--parse-workers` defaults to `min(4, (os.cpu_count() or 4) // 4)`, floor 1.
+Parse totals only ~3174 ns/packet, so beyond three or four workers it stops being
+the bottleneck and additional threads add reorder-ring contention for nothing. On
+a 192-core host the remaining cores are better left to Sceptre.
 
 ## 2. Architecture
 
@@ -229,6 +298,70 @@ Unchanged in policy, redistributed across threads:
    running and counts it.
 7. **Benchmark** (`scripts/bench_pipeline.py`) reporting end-to-end MS/s, run
    against the baseline before the rewrite and after.
+
+## 4a. Measured results (implementation complete)
+
+All on the 16-core Windows dev box, 3 senders, steady-state windows, medians of
+repeated runs. **Ratios transfer to the target host; absolute numbers do not.**
+
+**Full stack, through a real socket:**
+
+| Configuration | Throughput |
+|---|---|
+| Original pipeline, 3.13 GIL | 32 MS/s |
+| Original pipeline, 3.14t | 83 MS/s |
+| **Staged pipeline, 3.14t** | **154 MS/s** |
+
+That is 1.9x over the same-build baseline and 4.8x over the GIL baseline — but
+it is **not** the pipeline's ceiling. Zero queue drops were recorded, and adding
+senders made throughput *fall* (4 senders → 131, 6 → 112, 8 → 85 MS/s): on 16
+cores the load generator competes with the pipeline's own seven threads. The
+dev box cannot saturate this design.
+
+**Processing chain in isolation** (`--source memory`: pre-built batches, no
+socket, no sender processes), which is what the 192-core host will expose:
+
+| Parse workers | Throughput | Notes |
+|---|---|---|
+| 1 | 145 MS/s | parse and assembly serialized on the ring |
+| 2 | **261 MS/s** | 1.80x — parse sharding working |
+| 3 | 262 MS/s | plateau |
+| 4 | 262 MS/s | plateau (the default) |
+| 6 | 251 MS/s | ring contention costs ~4% |
+
+**The bottleneck has moved, as designed.** Parse is no longer binding past two
+workers; the single ordered assembly thread is, at ~3890 ns/packet. The default
+of `min(4, cores//4)` sits safely on the plateau.
+
+**What this predicts for the target host:** with no sender contention and
+`recvmmsg` amortizing the receive syscall, the full stack should approach the
+processing ceiling rather than sit at half of it. The remaining constraint will
+be the assembly thread.
+
+**Next lever, if more is needed:** assembly builds two dicts per packet (the
+record and its metadata). Replacing them with slotted structs is the obvious
+next step and was deliberately deferred — it was unnecessary while parse was the
+bottleneck, and it is the change most likely to disturb the emitted-unit
+contract that the 244-test suite pins.
+
+## 4b. Deviations from this spec, and why
+
+- **No zero-copy slab pool for `MmsgReceiver`** (§1b said there would be one).
+  Datagrams are copied out of the reusable slab into `bytes` inside the
+  receiver. The pool would save ~350 ns/packet of memcpy but makes slab lifetime
+  depend on how long a window holds its chunks. Once the syscall is amortized
+  the receive thread is no longer the bottleneck, so the copy buys simplicity
+  for something not needed.
+- **A failing `on_emit` no longer propagates out of `run()`.** It is caught on
+  the convert thread, counted on `emit_errors`, and logged. A consumer bug on
+  one window must not stop later windows, and a long-running ingest process
+  should not die at shutdown because a consumer threw. Visible via `stats()`
+  and the shutdown log. This is a deliberate contract change from the
+  single-threaded pipeline; `tests/test_runtime.py` pins the new behaviour.
+- **`decode_context` now runs before the `max_streams` check** rather than
+  after, because it moved to the parse workers. The outcome is identical (the
+  packet is dropped and counted either way); only wasted work under a
+  spoofed-stream flood differs, and it stays bounded.
 
 ## 5. Risks and non-goals
 

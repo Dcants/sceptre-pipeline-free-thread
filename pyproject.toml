@@ -4,11 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sceptre-pipeline"
-version = "0.1.0"
-description = "Live ingestion pipeline for a Sceptre SDR streaming IQ data over UDP (VITA-49.2 subset)."
+version = "0.2.0"
+description = "Free-threaded ingestion pipeline for a Sceptre SDR streaming IQ data over UDP (VITA-49.2 subset)."
 readme = "README.md"
-requires-python = ">=3.10"
-dependencies = ["numpy"]
+# Targets free-threaded CPython 3.14t. The code is correct on a GIL build too
+# (the CLI warns and the suite passes), it simply cannot use more than about one
+# core, because the parse workers serialize.
+requires-python = ">=3.14"
+dependencies = ["numpy>=2.1"]
 
 [project.optional-dependencies]
 dev = ["pytest", "pyinstaller"]

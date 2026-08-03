@@ -29,7 +29,7 @@ from conftest import (
 
 from sceptre_pipeline.buffer import BufferRouter
 from sceptre_pipeline.interpreter import Interpreter
-from sceptre_pipeline.queues import SHUTDOWN, BoundedRawQueue
+from sceptre_pipeline.queues import SHUTDOWN, BatchQueue
 from sceptre_pipeline.runtime import Pipeline
 from sceptre_pipeline.sources import LiveSource, PacketSource, ReplaySource
 
@@ -72,6 +72,16 @@ class _StopTrackingSource(PacketSource):
         self.stopped = True
 
 
+def _put(queue: BatchQueue, packet: bytes) -> None:
+    """Enqueue one packet as a single-packet batch.
+
+    The queue carries batches rather than packets (see queues.py: per-packet
+    handoffs get *worse* once the GIL is gone), so hand-fed test packets are
+    wrapped. Batch-of-one keeps these tests' packet-level timing intent.
+    """
+    queue.put([packet])
+
+
 def _run_in_thread(pipeline: Pipeline) -> threading.Thread:
     # daemon=True so a run()-hang regression can never wedge pytest at
     # interpreter exit (matches sources.py's own thread convention)
@@ -94,7 +104,7 @@ def test_replay_single_frequency_full_stack(single_frequency_path) -> None:
             emitted.append(unit)
 
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=8192)  # > 3073 items: never drops
+    raw_queue = BatchQueue(maxsize=8192)  # > 3073 items: never drops
     interpreter = Interpreter()
     router = BufferRouter(emit=emit, max_samples=100_000, max_age_s=1e9)
     source = ReplaySource(single_frequency_path, raw_queue, stop)
@@ -124,7 +134,7 @@ def test_replay_change_frequency_rf_transition(change_frequency_path) -> None:
             emitted.append(unit)
 
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=8192)
+    raw_queue = BatchQueue(maxsize=8192)
     interpreter = Interpreter()
     router = BufferRouter(emit=emit, max_samples=100_000, max_age_s=1e9)
     source = ReplaySource(change_frequency_path, raw_queue, stop)
@@ -154,7 +164,7 @@ def test_replay_change_frequency_rf_transition(change_frequency_path) -> None:
 def test_shutdown_and_timeout_are_not_conflated() -> None:
     emitted: list = []
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=64)
+    raw_queue = BatchQueue(maxsize=64)
     interpreter = Interpreter()
     router = BufferRouter(emit=emitted.append, max_samples=1_000_000, max_age_s=1e9)
 
@@ -172,8 +182,8 @@ def test_shutdown_and_timeout_are_not_conflated() -> None:
     )
 
     # hand-feed a context and one partial-window data packet, then nothing
-    raw_queue.put(build_context_packet(fields=standard_context_fields()))
-    raw_queue.put(build_data_packet(payload=TWO_SAMPLES, counter=0))
+    _put(raw_queue, build_context_packet(fields=standard_context_fields()))
+    _put(raw_queue, build_data_packet(payload=TWO_SAMPLES, counter=0))
 
     thread = _run_in_thread(pipeline)
     # let several get() timeouts elapse: None means "poll age + keep going"
@@ -196,15 +206,15 @@ def test_shutdown_and_timeout_are_not_conflated() -> None:
 def test_stop_event_path_flushes_final_window() -> None:
     emitted: list = []
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=64)
+    raw_queue = BatchQueue(maxsize=64)
     interpreter = Interpreter()
     router = BufferRouter(emit=emitted.append, max_samples=1_000_000, max_age_s=1e9)
     pipeline = Pipeline(
         _NoopSource(), raw_queue, interpreter, router, stop, poll_interval=0.02
     )
 
-    raw_queue.put(build_context_packet(fields=standard_context_fields()))
-    raw_queue.put(build_data_packet(payload=TWO_SAMPLES, counter=0))
+    _put(raw_queue, build_context_packet(fields=standard_context_fields()))
+    _put(raw_queue, build_data_packet(payload=TWO_SAMPLES, counter=0))
 
     thread = _run_in_thread(pipeline)
     time.sleep(0.2)  # process the partial window; no SHUTDOWN is enqueued
@@ -221,38 +231,45 @@ def test_stop_event_path_flushes_final_window() -> None:
 # --- 5: defense-in-depth — a raising process() must not kill Thread B ------
 
 
-def test_process_exception_does_not_kill_thread_b(caplog) -> None:
+def test_assemble_exception_does_not_kill_the_ordered_thread(caplog) -> None:
+    """Defense in depth: the ordered stage must survive a bug in assemble().
+
+    A dead assembly thread would stall the reorder ring permanently, so this
+    guard matters more than its Thread-B ancestor did.
+    """
     emitted: list = []
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=64)
+    raw_queue = BatchQueue(maxsize=64)
     interpreter = Interpreter()
 
-    def boom(_raw: bytes) -> dict:
+    def boom(_parsed) -> dict:
         raise RuntimeError("simulated bug inside the interpreter guard")
 
-    interpreter.process = boom  # type: ignore[method-assign]
+    interpreter.assemble = boom  # type: ignore[method-assign]
     router = BufferRouter(emit=emitted.append, max_samples=100, max_age_s=1e9)
     pipeline = Pipeline(
         _NoopSource(), raw_queue, interpreter, router, stop, poll_interval=0.02
     )
 
-    raw_queue.put(build_data_packet(payload=TWO_SAMPLES, counter=0))
+    _put(raw_queue, build_data_packet(payload=TWO_SAMPLES, counter=0))
     raw_queue.put(SHUTDOWN)
 
     with caplog.at_level(logging.WARNING, logger="sceptre_pipeline.runtime"):
         thread = _run_in_thread(pipeline)
         thread.join(timeout=5.0)
-    assert not thread.is_alive(), "a raising process() hung / killed Thread B"
-    assert interpreter.errors == 1, "the loop did not count the guarded failure"
+    assert not thread.is_alive(), "a raising assemble() hung / killed the pipeline"
+    assert pipeline.stats()["interpreter_errors"] == 1, (
+        "the ordered loop did not count the guarded failure"
+    )
     assert emitted == []
-    # H: the guarded drop must not be fully silent — it logs rate-limited,
+    # the guarded drop must not be fully silent — it logs rate-limited,
     # matching every other drop path's convention.
     guard_warnings = [
         r
         for r in caplog.records
-        if r.levelno == logging.WARNING and "process" in r.getMessage()
+        if r.levelno == logging.WARNING and "assemble" in r.getMessage()
     ]
-    assert guard_warnings, "the guarded process() failure was dropped silently"
+    assert guard_warnings, "the guarded assemble() failure was dropped silently"
 
 
 # --- 6: CLI (build_parser + main) -----------------------------------------
@@ -324,7 +341,7 @@ def test_live_loopback_smoke() -> None:
             emitted.append(unit)
 
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=256)
+    raw_queue = BatchQueue(maxsize=256)
     interpreter = Interpreter()
     # flush after 2 samples so a single 4-sample data packet emits immediately
     router = BufferRouter(emit=emit, max_samples=2, max_age_s=1e9)
@@ -358,11 +375,20 @@ def test_live_loopback_smoke() -> None:
 # --- A: a raising final flush must still join Thread A ---------------------
 
 
-def test_flush_error_in_finally_still_stops_source() -> None:
-    """If an emit raises during the final flush_all, run() must still call
-    source.stop() (join Thread A) and re-raise — not leak the source thread."""
+def test_emit_error_in_final_flush_is_counted_and_still_stops_source() -> None:
+    """CONTRACT CHANGE from the single-threaded pipeline.
+
+    Emission now happens on the convert thread, so an ``on_emit`` that raises is
+    caught, counted on ``emit_errors`` and logged — it no longer propagates out
+    of ``run()``. That is deliberate: a downstream consumer bug on one window
+    must not stop later windows from being converted and delivered, and a
+    long-running ingest process should not die at shutdown because a consumer
+    threw. The failure stays visible via ``stats()`` and the shutdown log.
+
+    What is unchanged: the source is still stopped on every exit path.
+    """
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=64)
+    raw_queue = BatchQueue(maxsize=64)
     interpreter = Interpreter()
 
     def boom_emit(_unit: dict) -> None:
@@ -377,10 +403,10 @@ def test_flush_error_in_finally_still_stops_source() -> None:
     )
 
     for sid in (1, 2):
-        raw_queue.put(
+        _put(raw_queue, 
             build_context_packet(fields=standard_context_fields(), stream_id=sid)
         )
-        raw_queue.put(build_data_packet(payload=TWO_SAMPLES, counter=0, stream_id=sid))
+        _put(raw_queue, build_data_packet(payload=TWO_SAMPLES, counter=0, stream_id=sid))
     raw_queue.put(SHUTDOWN)
 
     error: dict = {}
@@ -391,14 +417,13 @@ def test_flush_error_in_finally_still_stops_source() -> None:
         except BaseException as exc:  # noqa: BLE001 - capture for assertion
             error["exc"] = exc
 
-    thread = threading.Thread(
-        target=run, name="pipeline-thread-B", daemon=True
-    )
+    thread = threading.Thread(target=run, name="pipeline-run", daemon=True)
     thread.start()
     thread.join(timeout=5.0)
     assert not thread.is_alive(), "run() hung when the final flush raised"
-    assert isinstance(error.get("exc"), RuntimeError), "flush error was not propagated"
-    assert source.stopped, "source.stop() was skipped when flush_all raised (leak)"
+    assert "exc" not in error, "a failing consumer must not propagate out of run()"
+    assert pipeline.stats()["emit_errors"] == 2, "failing emits were not counted"
+    assert source.stopped, "source.stop() was skipped when the emit raised (leak)"
 
 
 # --- C: the age trigger under sustained traffic (kills the deleted-poll mutant)
@@ -416,7 +441,7 @@ def test_age_flush_under_sustained_traffic() -> None:
             emitted.append(unit)
 
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=4096)
+    raw_queue = BatchQueue(maxsize=4096)
     interpreter = Interpreter()
     # size never triggers; age (0.05 s) is the only mid-stream flush
     router = BufferRouter(emit=emit, max_samples=10_000_000, max_age_s=0.05)
@@ -428,11 +453,11 @@ def test_age_flush_under_sustained_traffic() -> None:
     ctx_pkt = build_context_packet(fields=standard_context_fields())
 
     def producer() -> None:
-        raw_queue.put(ctx_pkt)
+        _put(raw_queue, ctx_pkt)
         deadline = time.monotonic() + 0.3
         counter = 1
         while time.monotonic() < deadline:
-            raw_queue.put(
+            _put(raw_queue, 
                 build_data_packet(payload=TWO_SAMPLES, counter=counter & 0xF)
             )
             counter += 1
@@ -463,7 +488,7 @@ def test_age_flush_under_sustained_traffic() -> None:
 def test_pipeline_rejects_nonpositive_poll_interval() -> None:
     kwargs = dict(
         source=_NoopSource(),
-        raw_queue=BoundedRawQueue(maxsize=8),
+        batch_queue=BatchQueue(maxsize=8),
         interpreter=Interpreter(),
         router=BufferRouter(emit=lambda _u: None, max_samples=10, max_age_s=1e9),
         stop=threading.Event(),
