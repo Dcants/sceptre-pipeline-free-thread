@@ -344,6 +344,42 @@ next step and was deliberately deferred — it was unnecessary while parse was t
 bottleneck, and it is the change most likely to disturb the emitted-unit
 contract that the 244-test suite pins.
 
+## 4c. §1b was wrong: recvmmsg loses on Linux
+
+The Linux fast path was built, verified in a container, benchmarked — and then
+**demoted from the default**, because the premise behind it did not survive
+measurement.
+
+| Receiver (Linux, 8 KiB packets, 3 senders) | Throughput |
+|---|---|
+| portable (non-blocking drain) | **1097 kpkt/s** (912 ns/pkt) |
+| mmsg (`recvmmsg`, vlen 64) | 899 kpkt/s (1113 ns/pkt) |
+
+`recvmmsg` runs at **0.82x** the portable drain. Two reasons:
+
+1. §1b assumed receive is dominated by syscall overhead. That is true on
+   Windows (~2200–3200 ns/packet) but not on Linux, where `recv` costs 912 ns —
+   roughly three times cheaper. Batching the syscall saves proportionally far
+   less.
+2. `sock.recv()` allocates and fills a `bytes` object in one step, whereas the
+   mmsg path must copy each datagram out of the reusable slab afterwards. That
+   extra copy exceeds the syscall saving.
+
+**The larger correction:** on Linux, receive costs ~912 ns/packet against
+~3890 ns for the ordered assembly stage. Receive is about **4x faster than it
+needs to be** and is not the bottleneck at all, so further optimizing it — by
+either strategy — buys nothing. The §1b claim that it was "likely the biggest
+single lever available" was wrong.
+
+`MmsgReceiver` is kept, tested (9 Linux-only tests) and reachable via
+`--receiver mmsg`, because the balance depends on packet size, kernel and CPU:
+with many small datagrams the syscall term grows and it should win.
+`scripts/bench_receiver.py` settles it on any given host.
+
+Caveat: measured inside Docker Desktop's Linux VM on the 16-core Windows dev
+box, not on bare-metal Ubuntu. The mechanism is platform-independent, but the
+192-core host should be re-measured with `bench_receiver.py`.
+
 ## 4b. Deviations from this spec, and why
 
 - **No zero-copy slab pool for `MmsgReceiver`** (§1b said there would be one).

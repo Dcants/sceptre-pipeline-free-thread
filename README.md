@@ -11,8 +11,8 @@ VITA-49.2 subset (VRL disabled, no VRT trailer on context packets). The runtime 
 | Your situation | Prerequisites | The one command |
 |---|---|---|
 | Linux server or VM | Docker Engine or Podman | `SCEPTRE_PORT=5000 docker compose up live` |
-| Any OS, internet available | Python ≥ 3.10 | in a venv: `pip install .` then `python -m sceptre_pipeline --live --host 0.0.0.0 --port 5000` from the src folder of this project |
-| Air-gapped, Python installed | Python ≥ 3.10 + a prepared `wheelhouse/` | `pip install --no-index --find-links wheelhouse .` |
+| Any OS, internet available | Python ≥ 3.14 (**free-threaded 3.14t** for full speed) | in a venv: `pip install .` then `python -m sceptre_pipeline --live --host 0.0.0.0 --port 5000` from the src folder of this project |
+| Air-gapped, Python installed | Python ≥ 3.14 + a prepared `wheelhouse/` | `pip install --no-index --find-links wheelhouse .` |
 | No Python on the target | A build machine running the same OS | `python scripts/build_binary.py`, copy `dist/sceptre-pipeline` |
 
 > **Docker Desktop (Windows/macOS) cannot run live capture.** Its user-space
@@ -25,37 +25,106 @@ VITA-49.2 subset (VRL disabled, no VRT trailer on context packets). The runtime 
 
 ## Architecture
 
-Two threads, one bounded queue between them:
+Four stages on **free-threaded CPython 3.14t**, so interpretation actually uses
+more than one core:
 
 ```
                  ┌──────────────────────────────┐
- UDP socket ──►  │ Thread A — SOURCE            │
- or .pkl replay  │ socket / pickle-file reader  │   dumb and fast; never parses
+ UDP socket ──►  │ RECEIVE thread               │   non-blocking drain; select()
+ or .pkl replay  │ batches 64 packets at a time │   only when the socket is dry
                  └──────────────┬───────────────┘
-                                │ raw packet bytes
-                        bounded raw_queue        (lossy: drop-oldest + count)
+                                │ batch of raw packet bytes
+                          bounded BatchQueue     (lossy: drop-oldest + count)
                                 │
                  ┌──────────────▼───────────────┐
-                 │ Thread B — INTERPRETER +     │   parses headers, decodes context,
-                 │ BUFFER                       │   owns current_context, accumulates
-                 │                              │   IQ payloads, flushes on triggers
+                 │ N PARSE WORKERS (stateless)  │   header parse, context decode,
+                 │ default min(4, cores//4)     │   body slice — shards across cores
                  └──────────────┬───────────────┘
-                                │ on_emit(unit)
+                                │ parsed batch, tagged with a sequence number
+                          ReorderRing            (restores arrival order)
+                                │
+                 ┌──────────────▼───────────────┐
+                 │ ASSEMBLY thread (ordered)    │   per-stream context, counter-gap
+                 │ exactly one, always          │   detection, window accumulation
+                 └──────────────┬───────────────┘
+                                │ closed window (chunks not yet joined)
+                          bounded convert queue
+                                │
+                 ┌──────────────▼───────────────┐
+                 │ CONVERT + EMIT thread        │   join, byteswap, view, on_emit
+                 └──────────────┬───────────────┘
                                 ▼
                  {"samples": np.ndarray (complex64),
                   "context": {rf_hz, sample_rate_hz, ...},
                   "start_timestamp", "num_samples"}
 ```
 
-- **Thread A (SOURCE):** socket *or* pickle-file → pushes raw packet bytes onto a
-  bounded `raw_queue`.
-- **Thread B (INTERPRETER + BUFFER):** pulls raw bytes, parses the header, decodes
-  context, accumulates data payloads, flushes on triggers (context change, counter
-  gap, max samples, max age), and emits units to a downstream callback. The buffer
-  lives inside Thread B — it is not its own thread.
+Why four stages rather than the obvious two: the old design put ~80% of the work
+on a single consumer thread, so removing the GIL alone could never buy more than
+about 1.7x. Header parsing and body slicing are ~47% of that work and are
+perfectly stateless, so they shard. What *cannot* shard — the per-stream context
+map, the packet-counter gap detector, the window accumulator — stays on exactly
+one thread.
+
+**Packet order is preserved end to end.** Sequence numbers are assigned when a
+worker *claims* a batch (pop and increment under one lock), so sequence order
+equals arrival order; the reorder ring then feeds the assembly thread strictly in
+that order. Everything downstream may assume packets arrive in the order the
+socket delivered them. `tests/test_staged_ordering.py` proves emitted windows are
+byte-identical across 1, 2, 4 and 8 parse workers — worker count is a pure
+performance knob.
 
 Emitted units go to a pluggable `on_emit(unit)` callback, so a queue-backed sink
 can drop in later — see [Extending the pipeline](#extending-the-pipeline).
+
+## Performance
+
+Measured on a 16-core Windows dev box under real UDP load (medians; **ratios
+transfer between machines, absolute numbers do not**):
+
+| Configuration | Throughput |
+|---|---|
+| Previous two-thread pipeline, GIL build | 32 MS/s |
+| Previous two-thread pipeline, 3.14t | 83 MS/s |
+| **This pipeline, 3.14t** | **154 MS/s** |
+| This pipeline, processing chain in isolation | **262 MS/s** |
+
+The 154 MS/s figure is limited by that box, not by the pipeline: it recorded
+zero queue drops, and adding load *reduced* throughput because the sender
+processes compete with the pipeline's threads for the same 16 cores. The
+262 MS/s figure (`--source memory`, no socket and no senders) is the real
+processing ceiling, reached at just two parse workers; past that the single
+ordered assembly thread is the bottleneck.
+
+Reproduce either on your own hardware:
+
+```sh
+python scripts/bench_pipeline.py --senders 3            # full stack over UDP
+python scripts/bench_pipeline.py --source memory        # processing chain only
+python scripts/bench_pipeline.py --source memory --parse-workers 2
+python scripts/bench_receiver.py                        # receive strategies head to head
+```
+
+### Receive strategy
+
+`--receiver` selects how datagrams come off the socket. The default (`auto`)
+is the portable non-blocking drain **on every platform, Linux included**, which
+is a measured choice rather than an oversight:
+
+| Receiver (Linux, 8 KiB packets) | Throughput |
+|---|---|
+| portable | 1097 kpkt/s (912 ns/pkt) |
+| `recvmmsg` | 899 kpkt/s (1113 ns/pkt) |
+
+Batching the syscall was expected to win, and it does not. Linux `recv` is
+~3x cheaper than Windows `recvfrom` and already allocates its `bytes` in one
+step, so the syscall saving is smaller than the extra slab copy costs. More to
+the point, at 912 ns/packet receive is roughly **4x faster than the assembly
+stage needs**, so it is not the bottleneck on Linux at all.
+
+`--receiver mmsg` remains available and tested; with many small datagrams the
+syscall term grows and it should win. Settle it on your own hardware with
+`scripts/bench_receiver.py` rather than trusting either default.
 
 ## Multiple streams
 
@@ -222,7 +291,7 @@ import numpy as np
 
 from sceptre_pipeline.buffer import BufferRouter
 from sceptre_pipeline.interpreter import Interpreter
-from sceptre_pipeline.queues import BoundedRawQueue
+from sceptre_pipeline.queues import BatchQueue
 from sceptre_pipeline.runtime import Pipeline
 from sceptre_pipeline.sources import ReplaySource
 
@@ -240,7 +309,7 @@ def power_meter(unit):
 
 def main(capture_path):
     stop = threading.Event()
-    raw_queue = BoundedRawQueue(maxsize=32768)
+    raw_queue = BatchQueue(maxsize=512)  # capacity in BATCHES
     router = BufferRouter(emit=power_meter, max_samples=625_000, max_age_s=1.0)
     source = ReplaySource(capture_path, raw_queue, stop)
     Pipeline(source, raw_queue, Interpreter(), router, stop).run()
@@ -252,17 +321,21 @@ if __name__ == "__main__":
 
 Each `unit` dict carries `samples` (a complex64 `np.ndarray`), `context`
 (`rf_hz`, `sample_rate_hz`, `bandwidth_hz`, …), `stream_id`, `num_samples`,
-and `start_timestamp`. The callback runs on the pipeline's interpreter thread:
-return quickly (hand heavy work to your own queue/thread) and don't raise — an
-exception would propagate into the pipeline loop. For live ingest, swap
+and `start_timestamp`. Units arrive **in order**, on the pipeline's single
+convert/emit thread: return quickly, and hand heavy work to your own
+queue/thread rather than blocking here — a slow consumer applies backpressure
+all the way up to the lossy input queue, where the loss is counted. A callback
+that raises is caught, counted on `emit_errors` and logged; it will not stop
+later windows, but it will not be retried either. For live ingest, swap
 `ReplaySource(...)` for `LiveSource(host, port, raw_queue, stop)`.
 
 ## Local development
 
-Python ≥ 3.10 (developed on 3.13 / numpy 2.3):
+Free-threaded CPython 3.14t (developed on 3.14.6t / numpy 2.5):
 
 ```sh
-pip install -e '.[dev]'
+uv python install 3.14t
+uv venv --python 3.14t && uv pip install -e '.[dev]'
 
 # Replay a recorded capture offline (no SDR needed):
 python -m sceptre_pipeline --replay recordings/single_frequency.pkl
@@ -296,9 +369,9 @@ python receiver/recieve_udp.py --port 5000 --duration 5
   echo 'net.core.rmem_max=16777216' | sudo tee /etc/sysctl.d/99-sceptre.conf  # persist across reboots
   ```
 
-  The user-space raw queue is bounded separately — `--queue-size` (default
-  32768 packets) sets how much Thread-B stall it absorbs before dropping
-  oldest.
+  The user-space queue is bounded separately — `--queue-size` (default 512
+  **batches**, i.e. ~32768 packets at the default `--batch-size 64`) sets how
+  much downstream stall it absorbs before dropping oldest.
 - **Linux containers:** the container writes recordings as uid 1000
   (`appuser`); if your user has a different uid, run `chmod a+w recordings`
   once, or add `--user "$(id -u):$(id -g)"` to `docker compose run`.

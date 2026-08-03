@@ -55,6 +55,31 @@ DEFAULT_POLL_INTERVAL_S = 0.1
 MSG_DONTWAIT = 0x40  # Linux
 
 
+# recvmmsg(2) struct layout. Defined at module scope because a ctypes
+# Structure's ``_fields_`` may be assigned exactly once per class — building
+# them inside MmsgReceiver.__init__ works for the first instance and raises
+# "_fields_ is final" for every one after it. ctypes inserts the ABI's
+# alignment padding automatically (notably the 4 bytes after msg_namelen).
+class _IOVec(ctypes.Structure):
+    _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
+
+
+class _MsgHdr(ctypes.Structure):
+    _fields_ = [
+        ("msg_name", ctypes.c_void_p),
+        ("msg_namelen", ctypes.c_uint32),
+        ("msg_iov", ctypes.c_void_p),
+        ("msg_iovlen", ctypes.c_size_t),
+        ("msg_control", ctypes.c_void_p),
+        ("msg_controllen", ctypes.c_size_t),
+        ("msg_flags", ctypes.c_int),
+    ]
+
+
+class _MMsgHdr(ctypes.Structure):
+    _fields_ = [("msg_hdr", _MsgHdr), ("msg_len", ctypes.c_uint)]
+
+
 class PacketSource(ABC):
     """A producer of raw packet BATCHES running in its own thread."""
 
@@ -204,37 +229,27 @@ class PortableReceiver(_SocketReceiver):
 class MmsgReceiver(_SocketReceiver):
     """Linux ``recvmmsg(2)``: ONE syscall receives up to ``vlen`` datagrams.
 
-    Receive is otherwise the largest per-packet cost and it is almost entirely
-    syscall overhead, so amortizing it across a batch is the single biggest
-    lever available on the target host.
+    **Not the default, because measurement said so.** The reasoning that
+    motivated it — receive is mostly syscall overhead, so amortize the syscall —
+    holds on Windows but not on Linux, where ``recv`` is roughly three times
+    cheaper (912 ns/packet vs ~2200-3200). Batching then saves less than the
+    extra copy costs: ``recv`` allocates and fills a ``bytes`` in one step,
+    whereas this path must copy each datagram out of the reusable slab. Measured
+    at **0.82x** the portable drain on Linux with 8 KiB packets.
 
-    Datagrams are copied out of the reusable slab into ``bytes`` here rather
-    than handed downstream as views into it. A zero-copy slab pool would save
-    roughly one 8 KiB memcpy per packet, but it would make slab lifetime depend
-    on how long a window holds its chunks — and once the syscall is amortized
-    this thread is no longer the bottleneck, so the copy buys simplicity for
-    something we do not need.
+    It is kept, tested and available via ``--receiver mmsg`` because the balance
+    depends on packet size, kernel and CPU — with many small datagrams the
+    syscall term grows and this should win. Check on your own hardware with
+    ``scripts/bench_receiver.py`` rather than trusting either default.
 
-    Availability is checked at construction; callers fall back to
-    ``PortableReceiver``.
+    The wider point: on Linux, receive costs ~912 ns/packet against ~3890 ns for
+    the ordered assembly stage, so receive is roughly 4x faster than it needs to
+    be and is not the bottleneck at all. Optimizing it further buys nothing.
+
+    Datagrams are copied out of the slab rather than handed downstream as views
+    into it; a zero-copy pool would tie slab lifetime to how long a window holds
+    its chunks, for a saving on a stage that is not binding.
     """
-
-    class _IOVec(ctypes.Structure):
-        _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
-
-    class _MsgHdr(ctypes.Structure):
-        _fields_ = [
-            ("msg_name", ctypes.c_void_p),
-            ("msg_namelen", ctypes.c_uint32),
-            ("msg_iov", ctypes.c_void_p),
-            ("msg_iovlen", ctypes.c_size_t),
-            ("msg_control", ctypes.c_void_p),
-            ("msg_controllen", ctypes.c_size_t),
-            ("msg_flags", ctypes.c_int),
-        ]
-
-    class _MMsgHdr(ctypes.Structure):
-        pass
 
     @staticmethod
     def available() -> bool:
@@ -261,15 +276,10 @@ class MmsgReceiver(_SocketReceiver):
             ctypes.c_int,
             ctypes.c_void_p,
         ]
-        self._MMsgHdr._fields_ = [
-            ("msg_hdr", self._MsgHdr),
-            ("msg_len", ctypes.c_uint),
-        ]
-
         self._slab = (ctypes.c_char * (vlen * bufsize))()
         self._view = memoryview(self._slab).cast("B")
-        self._iovecs = (self._IOVec * vlen)()
-        self._msgs = (self._MMsgHdr * vlen)()
+        self._iovecs = (_IOVec * vlen)()
+        self._msgs = (_MMsgHdr * vlen)()
         base = ctypes.addressof(self._slab)
         for index in range(vlen):
             self._iovecs[index].iov_base = base + index * bufsize
@@ -307,21 +317,21 @@ def make_receiver(
 ) -> Receiver:
     """Choose a receive strategy.
 
-    ``auto`` prefers recvmmsg on Linux and falls back to the portable drain
-    everywhere else — and whenever addresses are needed, since recording wants
-    the peer address per packet and is a debug path, not the throughput path.
+    ``auto`` selects ``PortableReceiver`` on EVERY platform, Linux included.
+    That is a measured decision, not an oversight — see ``MmsgReceiver`` for why
+    the syscall-batching version loses on Linux. Pass ``mmsg`` explicitly to
+    override, and use ``scripts/bench_receiver.py`` to check on your hardware.
     """
-    if kind == "portable" or (kind == "auto" and (with_addr or not MmsgReceiver.available())):
+    if kind != "mmsg":
         return PortableReceiver(with_addr=with_addr)
-    if kind == "mmsg" and with_addr:
+    if with_addr:
+        # recording needs the peer address per packet, which the mmsg path does
+        # not populate; failing loudly beats silently losing addresses
         raise ValueError("--receiver mmsg cannot be combined with --record")
     try:
         return MmsgReceiver(vlen=vlen)
-    except OSError as exc:
-        if kind == "mmsg":
-            raise
-        logger.info("recvmmsg unavailable (%s); using the portable receiver", exc)
-        return PortableReceiver(with_addr=with_addr)
+    except OSError:
+        raise
 
 
 # --------------------------------------------------------------------------- #
