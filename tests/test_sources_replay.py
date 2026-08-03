@@ -209,6 +209,35 @@ def test_live_source_recorder_unaffected_by_queue_overflow() -> None:
     assert isinstance(ts_ns, int)
 
 
+def test_unusable_receiver_fails_fast_instead_of_hanging() -> None:
+    """A receiver that cannot be constructed must surface like a bind failure.
+
+    Regression: receiver construction happens before the socket exists, so a
+    failure there once killed the source thread with `ready` never set — and
+    anything waiting on it (the CLI's bind watchdog) waited forever. The thread
+    must set failed, set ready, and enqueue SHUTDOWN so the pipeline unwinds.
+
+    `--receiver mmsg` with a recorder is rejected on every platform, which makes
+    this portable; on Windows the same path is reached because recvmmsg does not
+    exist at all.
+    """
+    q = BatchQueue(maxsize=8)
+    stop = threading.Event()
+    source = LiveSource(
+        "127.0.0.1", 0, q, stop, recorder=Recorder(), receiver="mmsg"
+    )
+    source.start()
+    try:
+        assert source.ready.wait(5.0), "ready was never set; a waiter would hang"
+        assert source.failed is True, "the failure was not reported"
+        claimed = q.claim(timeout=2.0)
+        assert claimed is not None and claimed[1] is SHUTDOWN, (
+            "no SHUTDOWN enqueued; the pipeline would poll an empty queue forever"
+        )
+    finally:
+        source.stop()
+
+
 # --- receiver/recieve_udp.py refactor --------------------------------------
 
 

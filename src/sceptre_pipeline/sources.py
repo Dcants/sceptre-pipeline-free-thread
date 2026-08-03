@@ -397,9 +397,21 @@ class LiveSource(PacketSource):
 
     def _run(self) -> None:
         recording = self._recorder is not None
-        receiver = make_receiver(
-            self._receiver_kind, with_addr=recording, vlen=self._batch_size
-        )
+        # Constructing the receiver can fail before the socket exists (e.g.
+        # --receiver mmsg on a non-Linux host). That must surface exactly like a
+        # bind failure -- failed=True, ready set, SHUTDOWN enqueued -- because
+        # anything waiting on `ready` (the CLI's bind watchdog) would otherwise
+        # wait forever on a thread that has already died.
+        try:
+            receiver = make_receiver(
+                self._receiver_kind, with_addr=recording, vlen=self._batch_size
+            )
+        except (OSError, ValueError):
+            self.failed = True
+            logger.exception("could not create the '%s' receiver", self._receiver_kind)
+            self.ready.set()
+            self._queue.put(SHUTDOWN)
+            return
         self._receiver = receiver
         batch: list = []
         try:
