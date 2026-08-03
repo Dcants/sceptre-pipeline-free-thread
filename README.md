@@ -79,22 +79,38 @@ can drop in later — see [Extending the pipeline](#extending-the-pipeline).
 
 ## Performance
 
-Measured on a 16-core Windows dev box under real UDP load (medians; **ratios
-transfer between machines, absolute numbers do not**):
+Medians of repeated runs. **Ratios transfer between machines; absolute numbers
+do not** — measure on your own hardware.
+
+**Linux, free-threaded 3.14t** (in a container on the dev box) — the most
+representative comparison:
+
+| Pipeline | Under UDP load | Saturated? |
+|---|---|---|
+| Previous two-thread design | **85.9 MS/s** | **yes** — 1.1M queue drops |
+| This pipeline | **113.7 MS/s** | **no** — zero drops, load-limited |
+| This pipeline, processing chain only | **246 MS/s** | the real ceiling |
+
+The old design saturating at ~86 MS/s is its genuine ceiling. This one never
+saturated under the same load, so its 113.7 MS/s is a floor, not a limit: the
+`--source memory` figure of **246 MS/s** — no socket, no load generator
+competing for cores — is what the design actually sustains, i.e. **~2.9x**.
+
+**Windows, 16-core dev box:**
 
 | Configuration | Throughput |
 |---|---|
 | Previous two-thread pipeline, GIL build | 32 MS/s |
 | Previous two-thread pipeline, 3.14t | 83 MS/s |
 | **This pipeline, 3.14t** | **154 MS/s** |
-| This pipeline, processing chain in isolation | **262 MS/s** |
+| This pipeline, processing chain only | **262 MS/s** |
 
-The 154 MS/s figure is limited by that box, not by the pipeline: it recorded
-zero queue drops, and adding load *reduced* throughput because the sender
-processes compete with the pipeline's threads for the same 16 cores. The
-262 MS/s figure (`--source memory`, no socket and no senders) is the real
-processing ceiling, reached at just two parse workers; past that the single
-ordered assembly thread is the bottleneck.
+Where the gain comes from differs by platform. On Windows, parse sharding does
+the work (145 MS/s at one parse worker → 262 at two). On Linux, one worker
+already reaches 232 MS/s, so the win comes from splitting receive, parse,
+assembly and convert into concurrently-running stages at all. **On both, the
+single ordered assembly thread is now the bottleneck** — more parse workers
+past two or three buy nothing.
 
 Reproduce either on your own hardware:
 
@@ -228,8 +244,10 @@ reuse one from a previous bundle.
    ```
 
    downloads numpy wheels for Windows x86_64, Linux x86_64/aarch64, and macOS
-   arm64/x86_64 across CPython 3.10–3.13, plus the hatchling build toolchain,
-   into `wheelhouse/`, and prints a per-platform report.
+   arm64/x86_64 for CPython 3.14 in **both** the free-threaded (`cp314t`) and
+   stock (`cp314`) ABIs — a `cp314` numpy will not install on a free-threaded
+   interpreter — plus the hatchling build toolchain, into `wheelhouse/`, and
+   prints a per-platform report.
 
 2. Copy the repo **including `wheelhouse/`** to the target machine (USB drive,
    media transfer, etc.).

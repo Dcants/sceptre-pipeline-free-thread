@@ -8,9 +8,11 @@ Run this on an internet-connected machine, then copy the repo *including*
 Two kinds of wheels are collected:
 
 - **numpy**, cross-downloaded for every supported OS/arch x CPython version so
-  one wheelhouse serves any target machine. Each (platform, version) combo is
-  attempted independently; numpy occasionally drops or renames a tag, so a
-  single missing combo is reported but tolerated. The script exits nonzero
+  one wheelhouse serves any target machine. Both the free-threaded (cp314t)
+  and stock (cp314) ABIs are collected, because a cp314 numpy will not install
+  on a free-threaded interpreter. Each combo is attempted independently; numpy
+  occasionally drops or renames a tag, so a single missing combo is reported
+  but tolerated. The script exits nonzero
   only when an entire platform family yields nothing — that platform would be
   uninstallable offline.
 - **hatchling** (the build backend) and its dependencies, pure-Python, so the
@@ -28,7 +30,14 @@ from pathlib import Path
 
 WHEELHOUSE = Path(__file__).resolve().parent.parent / "wheelhouse"
 
-PYTHON_VERSIONS = ("3.10", "3.11", "3.12", "3.13")
+# (python version, ABI tag). Free-threaded CPython uses a distinct ABI tag with
+# a trailing "t" and its own wheels — a cp314 numpy will NOT install on 3.14t —
+# so both are collected: cp314t for the free-threaded interpreter this pipeline
+# targets, cp314 so a stock 3.14 can still install offline.
+PYTHON_TARGETS: tuple[tuple[str, str], ...] = (
+    ("3.14", "cp314t"),
+    ("3.14", "cp314"),
+)
 
 # Platform families -> candidate --platform tags, newest-compatible last.
 # pip accepts repeated --platform flags and matches a wheel against any of
@@ -65,8 +74,10 @@ PLATFORM_FAMILIES: dict[str, tuple[str, ...]] = {
 BUILD_TOOLCHAIN = ("hatchling",)
 
 
-def download_numpy(family: str, tags: tuple[str, ...], py_version: str) -> bool:
-    """Download one numpy (platform family, python version) combo.
+def download_numpy(
+    family: str, tags: tuple[str, ...], py_version: str, abi: str
+) -> bool:
+    """Download one numpy (platform family, python version, ABI) combo.
 
     Returns True on success. Output is captured and only replayed on failure
     so the per-combo report stays readable.
@@ -82,6 +93,8 @@ def download_numpy(family: str, tags: tuple[str, ...], py_version: str) -> bool:
         "cp",
         "--python-version",
         py_version,
+        "--abi",
+        abi,
         "-d",
         str(WHEELHOUSE),
     ]
@@ -117,10 +130,10 @@ def main() -> int:
     results: dict[str, dict[str, bool]] = {}
     for family, tags in PLATFORM_FAMILIES.items():
         results[family] = {}
-        for py_version in PYTHON_VERSIONS:
-            print(f"numpy  {family}  py{py_version} ...")
-            ok = download_numpy(family, tags, py_version)
-            results[family][py_version] = ok
+        for py_version, abi in PYTHON_TARGETS:
+            print(f"numpy  {family}  py{py_version} ({abi}) ...")
+            ok = download_numpy(family, tags, py_version, abi)
+            results[family][abi] = ok
             print(f"    {'ok' if ok else 'FAILED'}")
 
     print("build toolchain (hatchling + deps) ...")
@@ -131,7 +144,7 @@ def main() -> int:
     dead_families = []
     for family, by_version in results.items():
         marks = "  ".join(
-            f"py{v}:{'ok' if ok else 'FAIL'}" for v, ok in by_version.items()
+            f"{abi}:{'ok' if ok else 'FAIL'}" for abi, ok in by_version.items()
         )
         print(f"{family:16s} {marks}")
         if not any(by_version.values()):

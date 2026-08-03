@@ -1,11 +1,29 @@
 # syntax=docker/dockerfile:1
 
-FROM python:3.13-slim AS runtime
+# Free-threaded CPython 3.14t. The official python images ship no free-threaded
+# tag (python:3.14-slim is a GIL build, and python:3.14t-slim does not exist),
+# so the interpreter comes from uv, which publishes free-threaded builds and
+# resolves the cp314t numpy wheels this pipeline needs.
+#
+# On a GIL build the pipeline is still CORRECT — the suite passes — but the
+# parse workers serialize and throughput collapses to roughly one core's worth,
+# which is the entire thing this image exists to avoid.
+FROM debian:bookworm-slim AS runtime
 
-# Unbuffered stdout so the one-line-per-unit demo output appears live in
-# `docker logs`; without it Python block-buffers when stdout is not a tty.
 ENV PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_LINK_MODE=copy \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+RUN uv python install 3.14t && uv venv --python 3.14t "$VIRTUAL_ENV"
 
 WORKDIR /app
 
@@ -13,7 +31,12 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src/ src/
 
-RUN pip install --no-cache-dir .
+RUN uv pip install --no-cache .
+
+# Fail the build rather than silently shipping a GIL interpreter — the whole
+# point of this image is the free-threaded one.
+RUN python -c "import sys; assert not sys._is_gil_enabled(), 'GIL is enabled'; \
+print('free-threaded', sys.version)"
 
 RUN useradd --create-home appuser
 USER appuser
@@ -28,7 +51,7 @@ ENTRYPOINT ["python", "-m", "sceptre_pipeline"]
 FROM runtime AS test
 USER root
 
-RUN pip install --no-cache-dir .[dev]
+RUN uv pip install --no-cache pytest
 
 # tests/conftest.py resolves PROJECT_ROOT / "recordings"; one test imports
 # receiver/recieve_udp.py — all three trees must sit beside src/ under /app.

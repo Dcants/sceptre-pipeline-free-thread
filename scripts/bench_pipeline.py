@@ -37,12 +37,16 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 try:
     from sceptre_pipeline.__main__ import _build_runtime, build_parser
     from sceptre_pipeline.metrics import ThroughputMeter
-    from sceptre_pipeline.runtime import default_parse_workers
 except ImportError:  # not installed; run straight from the source tree
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
     from sceptre_pipeline.__main__ import _build_runtime, build_parser
     from sceptre_pipeline.metrics import ThroughputMeter
+
+try:
     from sceptre_pipeline.runtime import default_parse_workers
+except ImportError:  # benchmarking a pre-staged pipeline for an A/B baseline
+    def default_parse_workers() -> int:  # type: ignore[misc]
+        return 0
 
 BLASTER = PROJECT_ROOT / "scripts" / "udp_blast.py"
 SAMPLES_PER_PACKET = 1020
