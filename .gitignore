@@ -6,6 +6,10 @@ build/
 dist/
 *.egg-info/
 .venv/
+# uv writes this when a venv is created with uv, but this project builds with
+# hatchling and the Dockerfile installs via `uv pip install .` — nothing reads
+# it. Kept local rather than committed so it cannot drift into looking canonical.
+uv.lock
 
 # Deployment artifacts — regenerated per bundle, never committed.
 # wheelhouse/: offline-install wheels (scripts/build_wheelhouse.py).

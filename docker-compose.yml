@@ -1,9 +1,17 @@
+# The image tag MUST NOT collide with the original (GIL) pipeline's, which also
+# lives on this machine and also published `sceptre-pipeline`. Compose reuses any
+# locally-present image bearing the tag instead of building, so a shared tag
+# silently runs whichever repo built it last — the old pipeline's ~86 MS/s
+# ceiling then looks exactly like "the rewrite bought nothing", and Dockerfile's
+# free-threading assert never fires because it is a build step that got skipped.
+# `pull_policy: build` closes the rest of the hole: same tag, changed source.
 services:
   replay:
     build:
       context: .
       target: runtime
-    image: sceptre-pipeline
+    image: sceptre-pipeline-ft:0.2.0
+    pull_policy: build
     volumes:
       - ./recordings:/data/recordings:ro
     command: ["--replay", "/data/recordings/single_frequency.pkl"]
@@ -16,7 +24,8 @@ services:
     build:
       context: .
       target: runtime
-    image: sceptre-pipeline
+    image: sceptre-pipeline-ft:0.2.0
+    pull_policy: build
     # Linux Docker Engine / Podman only. Docker Desktop (Windows/Mac) cannot
     # deliver externally-arriving UDP to published container ports, so live
     # capture uses host networking: the container binds the host's network

@@ -4,7 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sceptre-pipeline"
-version = "0.2.0"
+# read from src/sceptre_pipeline/__init__.py so the startup banner's version
+# cannot drift from the packaged one — that banner is how a stale image is spotted
+dynamic = ["version"]
 description = "Free-threaded ingestion pipeline for a Sceptre SDR streaming IQ data over UDP (VITA-49.2 subset)."
 readme = "README.md"
 # Targets free-threaded CPython 3.14t. The code is correct on a GIL build too
@@ -15,6 +17,9 @@ dependencies = ["numpy>=2.1"]
 
 [project.optional-dependencies]
 dev = ["pytest", "pyinstaller"]
+
+[tool.hatch.version]
+path = "src/sceptre_pipeline/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sceptre_pipeline"]
