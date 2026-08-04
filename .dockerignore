@@ -1,5 +1,12 @@
 .venv/
 .git/
+# PyInstaller output from the Windows dev box: ~49 MB of win32 binaries that
+# the image never COPYs, so they are pure build-context upload cost when the
+# project folder is copied to the Linux host wholesale rather than cloned.
+build/
+dist/
+*.egg-info/
+uv.lock
 __pycache__/
 **/__pycache__/
 *.pyc
