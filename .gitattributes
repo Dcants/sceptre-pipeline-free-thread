@@ -1,0 +1,11 @@
+# This repo is developed on Windows and RUN on Linux (Docker + the Titan host),
+# so anything the Linux side executes must keep LF endings. A shell script that
+# arrives with CRLF fails as "bad interpreter: /usr/bin/env: no such file",
+# which reads like a missing dependency rather than a line-ending problem.
+*.sh        text eol=lf
+Dockerfile  text eol=lf
+*.yml       text eol=lf
+
+# Captures are pickled binaries; never touch their bytes.
+*.pkl       binary
+*.pdf       binary

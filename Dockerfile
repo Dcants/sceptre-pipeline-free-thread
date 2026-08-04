@@ -33,10 +33,18 @@ COPY src/ src/
 
 RUN uv pip install --no-cache .
 
-# Fail the build rather than silently shipping a GIL interpreter — the whole
-# point of this image is the free-threaded one.
-RUN python -c "import sys; assert not sys._is_gil_enabled(), 'GIL is enabled'; \
-print('free-threaded', sys.version)"
+# Fail the build rather than silently shipping an interpreter that cannot run
+# the parse workers in parallel — the whole point of this image.
+#
+# Importing the package FIRST is the load-bearing part. The build flag alone
+# only proves the interpreter is free-threaded; an extension module compiled
+# without free-threading support re-enables the GIL at IMPORT time, which no
+# check over a bare `import sys` can ever see. numpy arrives transitively via
+# sceptre_pipeline.buffer, so this covers both failures in one step.
+RUN python -c "import sysconfig, sys; import sceptre_pipeline; \
+assert sysconfig.get_config_var('Py_GIL_DISABLED') == 1, 'not a free-threaded build'; \
+assert not sys._is_gil_enabled(), 'an imported extension re-enabled the GIL'; \
+print('free-threaded OK', sys.version)"
 
 RUN useradd --create-home appuser
 USER appuser

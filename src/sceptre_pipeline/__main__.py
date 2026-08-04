@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
+import sysconfig
 import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from . import __version__
 from .buffer import DEFAULT_FLUSH_FIELDS, BufferRouter, Emit
 from .interpreter import DEFAULT_MAX_STREAMS, Interpreter
 from .metrics import ThroughputMeter
@@ -76,21 +79,48 @@ def _null_emit(unit: dict[str, Any]) -> None:
     pipeline rather than console I/O."""
 
 
-def _warn_if_gil_enabled() -> None:
-    """Warn loudly when running on a build that still has the GIL.
+def _log_runtime_banner(parse_workers: int) -> None:
+    """State what is actually running, on EVERY run, before a packet moves.
 
-    The staged pipeline is CORRECT on a stock interpreter — it just cannot use
-    more than about one core, because the parse workers serialize. That is a
-    performance cliff severe enough to look like a bug, so say so rather than
-    letting it be discovered by benchmark.
+    This used to speak only when the GIL was on, which made a correct
+    free-threaded run indistinguishable in the log from a run of an entirely
+    different build — the exact failure mode that cost a hardware test, when a
+    stale image sharing this project's Docker tag ran the OLD pipeline and no
+    line in the log contradicted it. A run that cannot say what it is cannot be
+    diagnosed afterwards, so identity is unconditional and the GIL warning
+    rides on top of it. The version is what catches a stale image.
+
+    Both GIL flags are reported because they answer different questions.
+    ``Py_GIL_DISABLED`` is the BUILD flag and the only reliable build check —
+    ``sys._is_gil_enabled()`` exists on stock 3.13+ as well and always returns
+    True there, so it alone cannot tell "GIL build" from "free-threaded build
+    whose GIL got switched back on". The runtime flag catches exactly that
+    second case, which is why this runs after the package (and therefore numpy)
+    has already been imported: an extension module without free-threading
+    support re-enables the GIL at import time, long after any build-time check.
     """
-    if getattr(sys, "_is_gil_enabled", lambda: True)():
+    free_threaded = sysconfig.get_config_var("Py_GIL_DISABLED") == 1
+    gil_on = getattr(sys, "_is_gil_enabled", lambda: True)()
+    logger.info(
+        "sceptre-pipeline %s | python %s | free-threaded build=%s gil=%s | "
+        "%d cores, %d parse workers",
+        __version__,
+        sys.version.split()[0],
+        free_threaded,
+        "ON" if gil_on else "off",
+        os.cpu_count() or 0,
+        parse_workers,
+    )
+    if gil_on:
         logger.warning(
-            "running on a GIL-enabled build (%s): the parse workers cannot run "
-            "in parallel, so throughput will be a fraction of what this "
-            "pipeline is designed for. Use a free-threaded interpreter "
-            "(python3.14t) for full performance.",
-            sys.version.split()[0],
+            "running with the GIL ENABLED: the parse workers cannot run in "
+            "parallel, so throughput will be a fraction of what this pipeline "
+            "is designed for. %s",
+            "This is a GIL build — use a free-threaded interpreter (python3.14t)."
+            if not free_threaded
+            else "This IS a free-threaded build, so the GIL was switched back on: "
+            "either PYTHON_GIL=1 / -X gil=1 is set, or an imported extension "
+            "module re-enabled it (PYTHONWARNINGS=always names the module).",
         )
 
 
@@ -294,7 +324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    _warn_if_gil_enabled()
+    _log_runtime_banner(args.parse_workers or default_parse_workers())
 
     # Wrap the demo consumer so every emitted unit is tallied on its way out;
     # the meter's summary logs at shutdown next to the "pipeline stopped" line.
