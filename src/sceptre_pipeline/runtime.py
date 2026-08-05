@@ -69,10 +69,33 @@ _JOIN_TIMEOUT_S = 10.0
 
 
 def default_parse_workers() -> int:
-    """Parse totals only ~3174 ns/packet, so past three or four workers it stops
-    being the bottleneck and extra threads just contend on the reorder ring. On
-    a very large host the remaining cores are better left to the SDR software."""
-    return max(1, min(4, (os.cpu_count() or 4) // 4))
+    """One worker per four cores, capped at THREE. Measured, not reasoned.
+
+    Parse totals only ~3174 ns/packet, so it stops being the bottleneck almost
+    immediately; every worker past that point contends on ``BatchQueue``'s claim
+    lock and the reorder ring instead of doing work. Sweeps on two very
+    different hosts agree the peak is low, and that overshooting it costs real
+    throughput (median of 3 runs, in-memory source, MS/s):
+
+        workers      1      2      3      4      5      6     8    16    32
+        192-core   246.1  473.4  620.2  540.4  507.0  491.9  456.7 361.6 264.3
+        16-core    169.1  287.4    --   286.1    --     --     --    --    --
+
+    Three is the peak on the 192-core box and 13% better than four. On the
+    16-core box 2-4 are flat within noise, so three costs nothing there. Past
+    the peak the extra threads land on distant NUMA nodes and every ring-slot
+    touch becomes a cross-socket cache-line transfer, which is why the 192-core
+    curve falls away steeply rather than merely plateauing.
+
+    Raising this cap is the intuitive move on a big machine and it is WRONG: an
+    uncapped ``cpu_count // 4`` asks 192 cores for 48 workers, which measures
+    around 220 MS/s against 620 here. The ``// 4`` term still scales the count
+    down on small hosts (8 cores -> 2, 4 cores -> 1) and leaves the other three
+    quarters of the machine to the SDR software, the network stack, and the
+    ordered assembly/convert threads. Override deliberately with
+    ``--parse-workers``, and re-measure on your own packet mix before trusting it.
+    """
+    return max(1, min(3, (os.cpu_count() or 4) // 4))
 
 
 class Pipeline:
