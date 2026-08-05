@@ -89,12 +89,14 @@ representative comparison:
 |---|---|---|
 | Previous two-thread design | **85.9 MS/s** | **yes** — 1.1M queue drops |
 | This pipeline | **113.7 MS/s** | **no** — zero drops, load-limited |
-| This pipeline, processing chain only | **246 MS/s** | the real ceiling |
+| This pipeline, processing chain only | **246 MS/s** | this host's ceiling |
 
 The old design saturating at ~86 MS/s is its genuine ceiling. This one never
 saturated under the same load, so its 113.7 MS/s is a floor, not a limit: the
 `--source memory` figure of **246 MS/s** — no socket, no load generator
-competing for cores — is what the design actually sustains, i.e. **~2.9x**.
+competing for cores — is what the design sustains *on this box*, i.e. **~2.9x**.
+That figure is a property of a 16-core laptop, not of the design; a real server
+runs away from it (see the 192-core numbers below).
 
 **Windows, 16-core dev box:**
 
@@ -105,21 +107,67 @@ competing for cores — is what the design actually sustains, i.e. **~2.9x**.
 | **This pipeline, 3.14t** | **154 MS/s** |
 | This pipeline, processing chain only | **262 MS/s** |
 
-Where the gain comes from differs by platform. On Windows, parse sharding does
-the work (145 MS/s at one parse worker → 262 at two). On Linux, one worker
-already reaches 232 MS/s, so the win comes from splitting receive, parse,
-assembly and convert into concurrently-running stages at all. **On both, the
-single ordered assembly thread is now the bottleneck** — more parse workers
-past two or three buy nothing.
+**Linux, 192-core server:**
+
+| Configuration | Throughput |
+|---|---|
+| GIL forced on (`PYTHON_GIL=1`), same image | 68.85 MS/s |
+| Free-threaded, 4 parse workers | 540 MS/s |
+| **Free-threaded, 3 parse workers (the default)** | **620 MS/s** |
+
+Same image, same load, one variable changed — **7.64x from free-threading
+alone**. This is the cleanest evidence in the project that the design does what
+it claims, and it is a single command to reproduce (see below).
+
+Parse-worker sweep on that host, median of 3 runs, `--source memory`:
+
+| workers | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|---|---|---|
+| MS/s | 246 | 473 | **620** | 540 | 507 | 492 | 457 | 362 | 264 |
+
+Where the gain comes from differs by machine. On the Windows dev box parse
+sharding does the work (145 MS/s at one parse worker → 262 at two). In a
+container on that same box one worker already reaches 232 MS/s, so there the
+win is mostly from running the stages concurrently at all, and the ordered
+assembly thread binds early. **That is a property of a small host, not of the
+design** — on a 192-core server parse sharding delivers 2.5x by itself
+(246 → 620 MS/s), and assembly does not become the bottleneck until far
+higher rates.
+
+Past the peak, extra workers do not merely stop helping — throughput **falls**,
+steeply, as the threads spread across NUMA nodes and every reorder-ring slot
+touch becomes a cross-socket cache-line transfer. `default_parse_workers`
+carries both sweeps and caps at three for this reason; raising that cap on a
+large machine is the intuitive move and it is exactly backwards.
+
+> **Benchmarking caution — read this before trusting any number.** A source that
+> cannot saturate the pipeline measures the source, not the pipeline. The
+> Sceptre's built-in signal generator tops out near **123 MS/s** regardless of
+> the sample rate you configure: it stamps the declared rate into the VITA-49
+> context packet and then delivers slower than real time. The `capture:` line
+> reports 100% (every sample arrived — just late), while wall-clock throughput
+> stays flat, so raising the configured rate to 1000 or 10000 MS/s looks like
+> success and proves nothing. Compare `pipeline throughput:` (wall-clock) against
+> `capture:` (sample-time completeness); they answer different questions. To load
+> the pipeline properly use `bench_pipeline.py --senders N` or `--source memory`.
 
 Reproduce either on your own hardware:
 
 ```sh
 python scripts/bench_pipeline.py --senders 3            # full stack over UDP
 python scripts/bench_pipeline.py --source memory        # processing chain only
-python scripts/bench_pipeline.py --source memory --parse-workers 2
+python scripts/bench_pipeline.py --source memory --parse-workers 3
 python scripts/bench_receiver.py                        # receive strategies head to head
+
+# Is free-threading actually doing anything? Same code, one variable:
+python scripts/bench_pipeline.py --source memory --quiet
+PYTHON_GIL=1 python scripts/bench_pipeline.py --source memory --quiet
 ```
+
+The second of those should collapse to a fraction of the first and print a
+`GIL ENABLED` warning. If the two agree, free-threading is not active — check
+the startup banner, which reports the build flag and the live GIL state on
+every run.
 
 ### Receive strategy
 
