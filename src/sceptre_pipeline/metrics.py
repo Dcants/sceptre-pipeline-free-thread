@@ -62,13 +62,14 @@ class _StreamStat:
 
     __slots__ = (
         "total_samples", "delivered", "expected", "_last_end", "_cur_rate",
-        "_pending", "rate", "bandwidth", "rate_changed",
+        "_pending", "rate", "bandwidth", "rate_changed", "_first_start",
     )
 
     def __init__(self) -> None:
         self.total_samples = 0  # every sample this stream emitted
         self.delivered = 0  # samples committed toward efficiency (== Σn after finalize)
         self.expected = 0.0  # delivered + integrated gap-loss (sample-time)
+        self._first_start: float | None = None  # sample-time start of the run
         self._last_end: float | None = None  # sample-time end of last committed window
         self._cur_rate: float | None = None  # rate in effect at the committed frontier
         self._pending: list[tuple[float, float, int]] = []  # min-heap on ts (jitter buffer)
@@ -83,6 +84,11 @@ class _StreamStat:
             self._commit(*heapq.heappop(self._pending))
 
     def _commit(self, ts: float, rate: float, n: int) -> None:
+        # min(), not first-write: commits run in sample-time order, but a window
+        # reordered deeper than the jitter buffer can still arrive with an
+        # earlier ts, and the span must not shrink when it does
+        if self._first_start is None or ts < self._first_start:
+            self._first_start = ts
         if self._last_end is not None:
             gap = ts - self._last_end
             if gap > 0:  # sample time the SDR produced but we never received
@@ -102,13 +108,49 @@ class _StreamStat:
         while self._pending:
             self._commit(*heapq.heappop(self._pending))
 
+    @property
+    def signal_seconds(self) -> float:
+        """Seconds of SIGNAL this stream covered, first window start to last end.
+
+        Measured as a sample-time span rather than ``expected / rate`` so that a
+        mid-run retune stays correct: each window contributed ``n / rate`` at the
+        rate actually in effect when ``_commit`` ran, so the span already carries
+        the right arithmetic and there is no single ``rate`` to divide by.
+        """
+        if self._first_start is None or self._last_end is None:
+            return 0.0
+        return max(0.0, self._last_end - self._first_start)
+
+
+REALTIME_OK = 0.95
+"""At or above this, sample time is keeping up with wall-clock and the source is
+genuinely streaming at the rate it declares."""
+
+REALTIME_SEVERE = 0.50
+"""Below this the source is not remotely real-time, and any throughput figure
+from the run is a measurement of the SOURCE rather than of this pipeline."""
+
 
 class ThroughputMeter:
     """Wrap an emit callback to measure the pipeline's output data rate.
 
+    Three orthogonal questions, three methods. Conflating them is how a source
+    that declares a rate it cannot sustain reads as a success:
+
+    * ``summary()`` — how fast did samples come out? (wall-clock)
+    * ``capture_summary()`` — did EVERY declared sample arrive? (sample time)
+    * ``realtime_summary()`` — did they arrive as fast as the stream CLAIMS to
+      run? (sample time against wall-clock)
+
+    A stream can score 100% on the second while running at a tenth of real time,
+    because every sample is present — merely late. Reading that 100% as a
+    throughput result is a live trap: a signal generator set to an impossible
+    rate stamps it into the context packet, delivers slowly, and reports perfect
+    capture at a rate no link could carry.
+
     ``clock`` is injectable so tests can pin ``elapsed`` deterministically; in
-    production it is ``time.monotonic`` (steady, never jumps backwards). Only
-    ``summary()`` uses the clock — ``capture_summary()`` runs on sample time.
+    production it is ``time.monotonic`` (steady, never jumps backwards).
+    ``capture_summary()`` alone runs purely on sample time.
     """
 
     def __init__(self, wrapped_emit: Emit, clock: Callable[[], float] = time.monotonic) -> None:
@@ -263,3 +305,53 @@ class ThroughputMeter:
         if extras:
             note += " (" + "; ".join(extras) + ")"
         return f"capture: {note} - {verdict}"
+
+    def realtime_summary(self) -> str | None:
+        """Did SIGNAL time advance as fast as WALL-CLOCK time?
+
+        ``capture_summary`` asks whether every sample arrived; this asks whether
+        they arrived on schedule. The two are independent, and only together do
+        they mean "the stream ran at its declared rate and we got all of it".
+
+        The failure this exists to catch: a source configured to a rate it cannot
+        physically produce stamps that rate into its context packets and then
+        emits slowly. Every sample is present and contiguous, so capture reports
+        a clean 100%, and ``delivered X MS/s`` is rendered from the DECLARED rate
+        (see ``capture_summary``) — so the log advertises a throughput the link
+        never carried. The factor below is what exposes it: complete data
+        delivered at 0.12x real time took eight times longer than the signal it
+        represents.
+
+        Live only. A replay's wall-clock has no relationship to capture time, so
+        the ratio is meaningless there (an unpaced replay measures CPU speed and
+        will read far ABOVE 1.0). Returns ``None`` when it cannot be computed:
+        no samples, no clock start, or no stream with two timestamped windows to
+        span.
+        """
+        if self._start is None or self.total_samples == 0:
+            return None
+        elapsed = self._clock() - self._start
+        if elapsed <= 0:
+            return None
+        for stat in self._streams.values():
+            stat.finalize()  # idempotent; capture_summary may have run already
+        # the widest span across streams: with several streams the run covers as
+        # much signal time as its longest-running one
+        signal = max(
+            (s.signal_seconds for s in self._streams.values()), default=0.0
+        )
+        if signal <= 0:  # single-window or untimed streams span nothing
+            return None
+        factor = signal / elapsed
+        body = (
+            f"real-time: {factor:.2f}x ({signal:.2f} s of signal in "
+            f"{elapsed:.2f} s wall-clock)"
+        )
+        if factor >= REALTIME_OK:
+            return f"{body} - OK"
+        if factor >= REALTIME_SEVERE:
+            return f"{body} - source slightly below its declared rate"
+        return (
+            f"{body} - SOURCE FAR BELOW ITS DECLARED RATE: throughput here "
+            "measures the source, not the pipeline"
+        )

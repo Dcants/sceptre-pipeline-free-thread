@@ -313,3 +313,75 @@ def test_capture_declared_unmeasurable_stream_is_flagged_not_hidden():
     line = meter.capture_summary()
     assert "bandwidth" not in line  # forced out of the lone-clean-stream branch
     assert "not assessable" in line
+
+
+# --- real-time factor ------------------------------------------------------ #
+# capture_summary answers "did every sample arrive"; realtime_summary answers
+# "did they arrive on schedule". A source configured to a rate it cannot produce
+# scores 100% on the first while failing the second, which is what made a
+# generator delivering ~120 MS/s report a clean "10000 MS/s" capture.
+
+
+def test_realtime_factor_flags_a_source_below_its_declared_rate():
+    # The field case: 3 contiguous windows declaring 1 GS/s carry 3 s of signal,
+    # but wall-clock took 24 s -> 0.125x. Capture still reads a perfect 100%.
+    meter = ThroughputMeter(lambda u: None, clock=_FakeClock(0.0, 24.0))
+    meter.start()
+    for ts in (0.0, 1.0, 2.0):
+        meter(_ctx_unit(1_000_000_000, 7, ts=ts, sample_rate_hz=1_000_000_000.0))
+    assert "= 100.0%" in meter.capture_summary()  # complete...
+    line = meter.realtime_summary()  # ...but eight times slower than real time
+    assert "real-time: 0.12x" in line
+    assert "3.00 s of signal in 24.00 s wall-clock" in line
+    assert "SOURCE FAR BELOW ITS DECLARED RATE" in line
+
+
+def test_realtime_factor_ok_when_the_stream_keeps_up():
+    # 3 s of signal delivered in 3.05 s of wall-clock -> 0.98x, no complaint.
+    meter = ThroughputMeter(lambda u: None, clock=_FakeClock(0.0, 3.05))
+    meter.start()
+    for ts in (0.0, 1.0, 2.0):
+        meter(_ctx_unit(10_000_000, 7, ts=ts, sample_rate_hz=10_000_000.0))
+    line = meter.realtime_summary()
+    assert "real-time: 0.98x" in line
+    assert line.endswith("- OK")
+
+
+def test_realtime_factor_middle_band_is_called_out_but_not_alarming():
+    # 3 s of signal in 4 s -> 0.75x: below real time, well above the severe floor.
+    meter = ThroughputMeter(lambda u: None, clock=_FakeClock(0.0, 4.0))
+    meter.start()
+    for ts in (0.0, 1.0, 2.0):
+        meter(_ctx_unit(10_000_000, 7, ts=ts, sample_rate_hz=10_000_000.0))
+    line = meter.realtime_summary()
+    assert "real-time: 0.75x" in line
+    assert "slightly below its declared rate" in line
+
+
+def test_realtime_factor_none_without_samples_clock_or_span():
+    assert ThroughputMeter(lambda u: None).realtime_summary() is None
+
+    no_start = ThroughputMeter(lambda u: None)
+    no_start(_ctx_unit(1000, 7, ts=0.0, sample_rate_hz=1000.0))
+    assert no_start.realtime_summary() is None  # start() never called
+
+    # a single window spans no measurable interval between two timestamps
+    one = ThroughputMeter(lambda u: None, clock=_FakeClock(0.0, 5.0))
+    one.start()
+    one(_ctx_unit(1000, 7, ts=0.0, sample_rate_hz=1000.0))
+    assert one.realtime_summary() is not None  # one window DOES span n/rate
+
+    untimed = ThroughputMeter(lambda u: None, clock=_FakeClock(0.0, 5.0))
+    untimed.start()
+    untimed(_ctx_unit(1000, 7, sample_rate_hz=1000.0))  # no start_timestamp
+    assert untimed.realtime_summary() is None
+
+
+def test_realtime_factor_survives_capture_summary_running_first():
+    # both finalize() the jitter buffer; the second call must not double-count
+    meter = ThroughputMeter(lambda u: None, clock=_FakeClock(0.0, 6.0))
+    meter.start()
+    for ts in (0.0, 1.0, 2.0):
+        meter(_ctx_unit(10_000_000, 7, ts=ts, sample_rate_hz=10_000_000.0))
+    meter.capture_summary()
+    assert "3.00 s of signal" in meter.realtime_summary()

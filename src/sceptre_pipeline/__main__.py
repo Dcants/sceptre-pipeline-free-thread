@@ -371,6 +371,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     capture = meter.capture_summary()
     if capture is not None and args.live:
         logger.info(capture)
+        # Completeness alone is not success: a source that declares a rate it
+        # cannot sustain delivers every sample LATE, scoring 100% above while
+        # the "delivered X MS/s" figure is rendered from the declared rate. This
+        # line is what separates "we got it all, on time" from "we got it all,
+        # eventually". Live-only for the same reason capture is.
+        realtime = meter.realtime_summary()
+        if realtime is not None:
+            logger.info(realtime)
 
     exit_code = 0
     if bind_failed.is_set():
